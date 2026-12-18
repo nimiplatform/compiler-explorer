@@ -1,0 +1,78 @@
+schema_version: 2
+manifest_role: submitted-input
+profile: standalone
+app_id: io.github.nimiplatform.compiler-explorer
+public_slug: compiler-explorer
+carriers:
+  - managed-web
+  - web
+routing_mode: spa
+surface_tone: auto
+access_mode: guest-preview
+locales:
+  en:
+    display_name: Compiler Explorer
+    summary: Local-first Godbolt Source-to-Assembly workbench compiling C/C++/Rust functions to line-mapped x86-64, ARM64, and WAT across -O0/-O2/-O3 with rainbow mapping, micro-op tooltips, opt diffs, CFG SVG, and an AI Assembly Tutor.
+  zh:
+    display_name: Compiler Explorer 编译器探索者
+    summary: 本地优先的 Godbolt 源码与汇编工作台，支持 C/C++/Rust 函数实时编译为带彩虹行号映射的 x86-64、ARM64 与 WAT 汇编，内置 -O0/-O2/-O3 对比、微操作周期提示、SVG 控制流图与按需 AI 汇编导师。
+app_access:
+  - runtime.consume
+  - integration.provide
+ai_slots:
+  - slot_id: asm_tutor
+    capability_contract: text.generate
+    label: AI Assembly & Optimization Tutor
+    description: Explains emitted x86-64, ARM64, and WebAssembly instructions, diagnoses compiler optimization bottlenecks, and proposes faster rewrites with predicted instruction reductions on demand.
+    required: true
+remote_access:
+  mode: direct
+storage_policy:
+  kind: nimi-mediated-default
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build
+  test_command: pnpm run test:app
+  targets:
+    desktop-universal:
+      payload_path: dist/renderer
+      runtime_entry: payload/index.html
+      build_command: pnpm run build
+    web:
+      payload_path: dist-web
+      runtime_entry: payload/index.html
+      build_command: pnpm run build:web
+local_development:
+  electron:
+    renderer_origin: http://127.0.0.1:4493
+  web:
+    command: pnpm run dev:web
+    local_port: 4493
+safety_profile:
+  intended_audience: general
+  content_descriptors: []
+  ai:
+    direct_interaction: true
+    interaction_notice: present
+    risk_features: []
+    subject_notice: not-applicable
+    outputs:
+      - modality: text
+        exposure: exportable
+        publication_control: not-applicable
+        in_product_notice: present
+        export_visible_marking: absent
+        machine_readable_marking: absent
+  data_practices:
+    publisher_direct_external_network: false
+    telemetry: []
+    third_party_account: none
+    user_content_sharing: none
+    commercial_features: []
+    sensitive_data_categories: []
+  high_impact_decision_uses: []
+metadata:
+  icon: assets/icon.png
+  author: Compiler Explorer Authors (Matt Godbolt et al.); Nimi adaptation contributors
+  homepage_url: https://github.com/nimiplatform/compiler-explorer
+  support_url: https://github.com/nimiplatform/compiler-explorer/issues

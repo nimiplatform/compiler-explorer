@@ -1,43 +1,9 @@
-# If you change this file, please also modify .prettierignore
-# build generated files
-/.node-bin
-/.npm-updated
-/node_modules
-/out
-/coverage
-
-# generated from opcode docenzier.py scripts
-/asm-docs*
-/etc/scripts/asm-docs*
-
-# Python virtual environments, uv, and build artifacts
-/etc/scripts/*/.venv
-/etc/scripts/*/.uv
-/etc/scripts/*/*.egg-info
-
-# user local customizations
-/etc/**/*.local.*
-/lib/storage/data
-
-# IDE project files
-/.idea/shelf
-/.vs
-/nbproject
-*.vscode
-*.code-workspace
-/.zed
-
-# random bits
-f.out
-newrelic_agent.log
-*.heapsnapshot
-*.swp
-
-# approval tests
-*.received.*
-
-# Claude local settings
-.claude/settings.local.json
-.aider*
-
-etc/scripts/ce-properties-wizard/ce_properties_wizard/__pycache__
+node_modules/
+.vite/
+dist/
+dist-web/
+*.nimiapp
+.DS_Store
+Thumbs.db
+coverage/
+.nimi/local/
