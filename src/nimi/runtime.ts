@@ -1,47 +1,36 @@
 import {
   getNimiShell,
   isNimiConnectionRequiredResult,
-  isNimiSlotReady,
   NIMI_CONNECTION_REQUIRED_REASON_CODE,
   requireNimiRuntime,
   waitForNimiShell,
+  type NimiAppScope,
+  type NimiRequireRuntimeBlockedResult,
   type NimiRequireRuntimeOptions,
   type NimiRequireRuntimeResult,
   type NimiShellElement,
-  type NimiShellSlotState,
 } from '@nimiplatform/app-shell';
-import type {
-  NimiLocalAppTextMessage,
-  NimiLocalAppTextTurnEvent,
-} from '@nimiplatform/sdk/app';
 
-export const SLOT_ASM_TUTOR = 'asm_tutor';
-export const CE_AI_MAX_TOKENS = 2400;
-
-export { isNimiConnectionRequiredResult, isNimiSlotReady, NIMI_CONNECTION_REQUIRED_REASON_CODE };
+export {
+  getNimiShell,
+  isNimiConnectionRequiredResult,
+  NIMI_CONNECTION_REQUIRED_REASON_CODE,
+  requireNimiRuntime,
+  waitForNimiShell,
+};
+export type {
+  NimiAppScope,
+  NimiRequireRuntimeBlockedResult,
+  NimiRequireRuntimeOptions,
+  NimiRequireRuntimeResult,
+  NimiShellElement,
+};
 
 export type RequireRuntimeFn = (
   options?: NimiRequireRuntimeOptions,
 ) => Promise<NimiRequireRuntimeResult>;
 
-let requireRuntimeOverride: RequireRuntimeFn | null = null;
 const activeCancelHandlers = new Set<() => void>();
-
-export function setRequireRuntimeOverride(fn: RequireRuntimeFn | null): void {
-  requireRuntimeOverride = fn;
-}
-
-export function isAsmTutorSlotConfigured(
-  slot: NimiShellSlotState | null | undefined,
-): boolean {
-  if (!slot) return false;
-  if (isNimiSlotReady(slot)) return true;
-  return (
-    slot.posture === 'local-configured' ||
-    slot.posture === 'cloud-configured' ||
-    slot.posture === 'external-configured'
-  );
-}
 
 export function registerActiveNimiOperation(cancel: () => void): () => void {
   activeCancelHandlers.add(cancel);
@@ -57,123 +46,26 @@ export function abortAllActiveNimiOperations(): number {
     try {
       cancel();
     } catch {
-      // Best-effort abort on disconnect or unmount
+      // Best-effort abort during disconnect or teardown.
     }
   }
   return handlers.length;
 }
 
-export interface StreamAsmTutorOptions {
-  readonly feature?: string;
-  readonly messages: readonly NimiLocalAppTextMessage[];
-  readonly maxTokens?: number;
-  readonly temperature?: number;
-  readonly signal?: AbortSignal;
-  readonly onDelta?: (chunk: string, fullText: string) => void;
-  readonly requireRuntimeFn?: RequireRuntimeFn;
-}
-
-export type StreamAsmTutorResult =
-  | { readonly status: 'completed'; readonly text: string }
-  | { readonly status: 'canceled'; readonly text: string }
-  | { readonly status: 'connection-required' }
-  | { readonly status: 'failed'; readonly message: string; readonly text: string };
-
-/**
- * Streams an on-demand AI Assembly & Optimization Tutor turn through Nimi Runtime
- * using the declared `asm_tutor` slot with generous `maxTokens: 2400`.
- */
-export async function streamAsmTutorTurn(
-  options: StreamAsmTutorOptions,
-): Promise<StreamAsmTutorResult> {
-  const requireFn = options.requireRuntimeFn ?? requireRuntimeOverride ?? requireNimiRuntime;
-  const runtime = await requireFn({
-    feature: options.feature ?? 'AI Assembly Tutor',
-    slotId: SLOT_ASM_TUTOR,
-    ...(options.signal ? { signal: options.signal } : {}),
-  });
-
-  if (isNimiConnectionRequiredResult(runtime) || !runtime.ok) {
-    return { status: 'connection-required' };
-  }
-
-  const { scope } = runtime;
-  if (options.signal?.aborted || scope.signal.aborted) {
-    return { status: 'canceled', text: '' };
-  }
-
-  let fullText = '';
-  let aborted = false;
-
-  const stream = await scope.client.ai.text.streamTurn({
-    selection: { slotId: SLOT_ASM_TUTOR },
-    messages: options.messages,
-    maxTokens: options.maxTokens ?? CE_AI_MAX_TOKENS,
-    temperature: options.temperature ?? 0.35,
-  });
-
-  const cancelStream = () => {
-    aborted = true;
-    void Promise.resolve(stream.cancel()).catch(() => undefined);
-  };
-
-  const unregister = registerActiveNimiOperation(cancelStream);
-  options.signal?.addEventListener('abort', cancelStream, { once: true });
-  scope.signal.addEventListener('abort', cancelStream, { once: true });
-
-  try {
-    for await (const event of stream as AsyncIterable<NimiLocalAppTextTurnEvent>) {
-      if (aborted || options.signal?.aborted || scope.signal.aborted) {
-        return { status: 'canceled', text: fullText };
-      }
-      if (event.type === 'delta' && event.text) {
-        fullText += event.text;
-        options.onDelta?.(event.text, fullText);
-      } else if (event.type === 'failed') {
-        const hint = event.actionHint ? ` (${event.actionHint})` : '';
-        return {
-          status: 'failed',
-          message: `${event.reasonCode || 'AI Assembly Tutor analysis failed'}${hint}`,
-          text: fullText,
-        };
-      } else if (event.type === 'completed') {
-        return { status: 'completed', text: fullText };
-      }
-    }
-    return aborted
-      ? { status: 'canceled', text: fullText }
-      : { status: 'completed', text: fullText };
-  } catch (error) {
-    if (aborted || options.signal?.aborted || scope.signal.aborted) {
-      return { status: 'canceled', text: fullText };
-    }
-    return {
-      status: 'failed',
-      message: error instanceof Error ? error.message : String(error),
-      text: fullText,
-    };
-  } finally {
-    unregister();
-    options.signal?.removeEventListener('abort', cancelStream);
-    scope.signal.removeEventListener('abort', cancelStream);
-  }
-}
-
-export interface PassiveLifecycleCallbacks {
+export interface PassiveNimiLifecycleCallbacks {
   readonly onAbortInFlightWork?: () => void;
-  /** Called on transient disconnect (`retained: true`); local code/snippets/settings MUST stay intact. */
   readonly onTransientDisconnect?: () => void;
   readonly onAccountSessionCleared?: () => void;
+  readonly shell?: NimiShellElement | null;
 }
 
 /**
  * Passively attaches lifecycle listeners to the sibling `<nimi-shell>`.
- * Never prompts on startup and NEVER clears local code, snippets, or compiler
- * settings on `nimi:scope-change({ scope: null, retained: true })`.
+ * Never calls `requireNimiRuntime` on boot and never disrupts the user's
+ * connected Compiler Explorer server session.
  */
 export function attachPassiveNimiLifecycle(
-  callbacks: PassiveLifecycleCallbacks = {},
-  options: { readonly shell?: NimiShellElement | null } = {},
+  callbacks: PassiveNimiLifecycleCallbacks = {},
 ): () => void {
   let disposed = false;
   let boundShell: NimiShellElement | null = null;
@@ -186,13 +78,13 @@ export function attachPassiveNimiLifecycle(
         reason?: string;
       }>
     ).detail;
-    const nextScope = detail ? (detail.scope ?? null) : (boundShell?.scope ?? null);
-    if (!nextScope) {
+
+    if (!detail || detail.scope === null || detail.scope === undefined) {
       abortAllActiveNimiOperations();
       callbacks.onAbortInFlightWork?.();
       if (
-        detail?.retained === false &&
-        (detail.reason === 'signed-out' || detail.reason === 'revoked')
+        detail?.retained === false
+        && (detail.reason === 'signed-out' || detail.reason === 'revoked')
       ) {
         callbacks.onAccountSessionCleared?.();
       } else {
@@ -203,14 +95,12 @@ export function attachPassiveNimiLifecycle(
 
   const onDisconnected = (event: Event) => {
     const detail = (
-      event as CustomEvent<{ manual?: boolean; retained?: boolean }>
+      event as CustomEvent<{ retained?: boolean; manual?: boolean }>
     ).detail;
     abortAllActiveNimiOperations();
     callbacks.onAbortInFlightWork?.();
     if (detail?.retained === false && detail?.manual === true) {
       callbacks.onAccountSessionCleared?.();
-    } else {
-      callbacks.onTransientDisconnect?.();
     }
   };
 
@@ -228,13 +118,15 @@ export function attachPassiveNimiLifecycle(
     shell.addEventListener('nimi:revoked', onRevoked);
   };
 
-  const immediate = options.shell ?? getNimiShell();
+  const immediate = callbacks.shell ?? getNimiShell();
   if (immediate) {
     bind(immediate);
   } else if (typeof document !== 'undefined') {
-    void waitForNimiShell({ timeoutMs: 8000 })
+    void waitForNimiShell({ timeoutMs: 8_000 })
       .then((shell) => bind(shell))
-      .catch(() => undefined);
+      .catch(() => {
+        // Standalone test environment without custom element upgrade.
+      });
   }
 
   return () => {

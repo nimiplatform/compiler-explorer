@@ -1,132 +1,94 @@
 @import "tailwindcss";
 
-:root,
-[data-theme='light'] {
-  --ce-bg: #f5f0e5;
-  --ce-surface: #fdfbf6;
-  --ce-surface-alt: #f2ece0;
-  --ce-toolbar: #ebe3d3;
-  --ce-border: #d7ccb7;
-  --ce-border-strong: #bfb299;
-  --ce-ink: #222126;
-  --ce-ink-muted: #5d5850;
-  --ce-ink-subtle: #837c70;
-  --ce-accent: #4aa117;
-  --ce-accent-bright: #67c52a;
-  --ce-accent-soft: rgba(103, 197, 42, 0.14);
-  --ce-hover-line: rgba(34, 102, 153, 0.14);
-  --ce-highlight-outline: #2563eb;
-  --ce-danger: #c62828;
-  --ce-danger-soft: rgba(198, 40, 40, 0.11);
-  --ce-warn: #b45309;
-  --ce-warn-soft: rgba(180, 83, 9, 0.12);
-  --ce-good: #1f7a38;
-  --ce-good-soft: rgba(31, 122, 56, 0.12);
-
-  /* Syntax colors (Warm Cream light theme) */
-  --ce-syn-kw: #8b2675;
-  --ce-syn-type: #0d627a;
-  --ce-syn-num: #b24c12;
-  --ce-syn-comment: #7b7466;
-  --ce-syn-mnem: #1a4b8c;
-  --ce-syn-reg: #a33e10;
-  --ce-syn-label: #2c7a1f;
-  --ce-syn-dir: #6c5a7e;
-  --ce-syn-tag-bg: rgba(74, 161, 23, 0.15);
-  --ce-syn-tag-ink: #2a6d0a;
-
-  /* Upstream Compiler Explorer Cynthia Brewer Set3 rainbow tints */
-  --ce-rb-0: rgba(141, 211, 199, 0.36);
-  --ce-rb-1: rgba(255, 240, 150, 0.42);
-  --ce-rb-2: rgba(190, 186, 218, 0.36);
-  --ce-rb-3: rgba(251, 128, 114, 0.32);
-  --ce-rb-4: rgba(128, 177, 211, 0.36);
-  --ce-rb-5: rgba(253, 180, 98, 0.36);
-  --ce-rb-6: rgba(179, 222, 105, 0.36);
-  --ce-rb-7: rgba(252, 205, 229, 0.42);
-  --ce-rb-8: rgba(205, 205, 205, 0.38);
-  --ce-rb-9: rgba(188, 128, 189, 0.32);
-  --ce-rb-10: rgba(204, 234, 197, 0.42);
-  --ce-rb-11: rgba(255, 237, 111, 0.38);
-
-  --ce-rb-solid-0: #3ba393;
-  --ce-rb-solid-1: #c2a70a;
-  --ce-rb-solid-2: #7b74b8;
-  --ce-rb-solid-3: #df5444;
-  --ce-rb-solid-4: #3f84b6;
-  --ce-rb-solid-5: #dc8624;
-  --ce-rb-solid-6: #74a91f;
-  --ce-rb-solid-7: #d1689e;
-  --ce-rb-solid-8: #7d7d7d;
-  --ce-rb-solid-9: #9d559e;
-  --ce-rb-solid-10: #55a64d;
-  --ce-rb-solid-11: #c7a600;
-}
-
-[data-theme='dark'] {
-  --ce-bg: #111622;
-  --ce-surface: #171d2c;
-  --ce-surface-alt: #131926;
-  --ce-toolbar: #1c2335;
-  --ce-border: #2c3650;
-  --ce-border-strong: #3d4b6e;
-  --ce-ink: #e6ecf7;
-  --ce-ink-muted: #9aa8c4;
-  --ce-ink-subtle: #6e7d9b;
+:root {
+  --ce-bg: #10141c;
+  --ce-bg-elevated: #141a24;
+  --ce-surface: #181f2b;
+  --ce-surface-muted: #1f2736;
+  --ce-surface-hover: #273144;
+  --ce-border: #2a3448;
+  --ce-border-strong: #3b4863;
+  --ce-text: #f1f5fb;
+  --ce-text-muted: #98a6c0;
   --ce-accent: #67c52a;
-  --ce-accent-bright: #7ee03e;
-  --ce-accent-soft: rgba(103, 197, 42, 0.16);
-  --ce-hover-line: rgba(96, 165, 250, 0.22);
-  --ce-highlight-outline: #60a5fa;
-  --ce-danger: #f87171;
-  --ce-danger-soft: rgba(248, 113, 113, 0.15);
-  --ce-warn: #fbbf24;
-  --ce-warn-soft: rgba(251, 191, 36, 0.15);
-  --ce-good: #4ade80;
-  --ce-good-soft: rgba(74, 222, 128, 0.14);
+  --ce-accent-hover: #7ad83d;
+  --ce-accent-ink: #0c1707;
+  --ce-accent-soft: rgba(103, 197, 42, 0.14);
+  --ce-accent-border: rgba(103, 197, 42, 0.36);
+  --ce-amber: #fbbf24;
+  --ce-amber-soft: rgba(251, 191, 36, 0.14);
+  --ce-rose: #fb7185;
+  --ce-rose-soft: rgba(251, 113, 133, 0.14);
+  --ce-sky: #38bdf8;
+  --ce-sky-soft: rgba(56, 189, 248, 0.14);
+  --ce-asm-label: #7dd3fc;
+  --ce-asm-comment: #6e7f9e;
+  --ce-asm-mnemonic: #a7f3d0;
+  --ce-mono: 'Cascadia Code', 'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, monospace;
 
-  /* Syntax colors (Midnight Slate dark theme) */
-  --ce-syn-kw: #d799ff;
-  --ce-syn-type: #69d6eb;
-  --ce-syn-num: #f7aa77;
-  --ce-syn-comment: #7282a3;
-  --ce-syn-mnem: #7eb8ff;
-  --ce-syn-reg: #f5b971;
-  --ce-syn-label: #8ce561;
-  --ce-syn-dir: #b39ddb;
-  --ce-syn-tag-bg: rgba(103, 197, 42, 0.18);
-  --ce-syn-tag-ink: #9bf067;
+  --ce-rainbow-0: rgba(103, 197, 42, 0.13);
+  --ce-rainbow-1: rgba(56, 189, 248, 0.13);
+  --ce-rainbow-2: rgba(192, 132, 252, 0.13);
+  --ce-rainbow-3: rgba(251, 191, 36, 0.13);
+  --ce-rainbow-4: rgba(244, 114, 182, 0.13);
+  --ce-rainbow-5: rgba(45, 212, 191, 0.13);
+  --ce-rainbow-6: rgba(251, 146, 60, 0.13);
+  --ce-rainbow-7: rgba(129, 140, 248, 0.13);
 
-  /* Upstream Compiler Explorer dark rainbow tints */
-  --ce-rb-0: rgba(40, 110, 100, 0.34);
-  --ce-rb-1: rgba(132, 126, 36, 0.32);
-  --ce-rb-2: rgba(78, 66, 168, 0.34);
-  --ce-rb-3: rgba(146, 48, 38, 0.34);
-  --ce-rb-4: rgba(42, 98, 146, 0.36);
-  --ce-rb-5: rgba(154, 92, 24, 0.34);
-  --ce-rb-6: rgba(74, 118, 22, 0.34);
-  --ce-rb-7: rgba(145, 36, 92, 0.34);
-  --ce-rb-8: rgba(96, 82, 82, 0.34);
-  --ce-rb-9: rgba(112, 34, 124, 0.34);
-  --ce-rb-10: rgba(38, 124, 34, 0.34);
-  --ce-rb-11: rgba(138, 118, 22, 0.34);
-
-  --ce-rb-solid-0: #5cd4c4;
-  --ce-rb-solid-1: #e4d855;
-  --ce-rb-solid-2: #a99ff5;
-  --ce-rb-solid-3: #f27c70;
-  --ce-rb-solid-4: #6db8f2;
-  --ce-rb-solid-5: #f2a955;
-  --ce-rb-solid-6: #a5df58;
-  --ce-rb-solid-7: #ed85b8;
-  --ce-rb-solid-8: #b5a7a7;
-  --ce-rb-solid-9: #d780e6;
-  --ce-rb-solid-10: #7be073;
-  --ce-rb-solid-11: #edd24a;
+  --ce-rainbow-strong-0: rgba(103, 197, 42, 0.3);
+  --ce-rainbow-strong-1: rgba(56, 189, 248, 0.3);
+  --ce-rainbow-strong-2: rgba(192, 132, 252, 0.3);
+  --ce-rainbow-strong-3: rgba(251, 191, 36, 0.3);
+  --ce-rainbow-strong-4: rgba(244, 114, 182, 0.3);
+  --ce-rainbow-strong-5: rgba(45, 212, 191, 0.3);
+  --ce-rainbow-strong-6: rgba(251, 146, 60, 0.3);
+  --ce-rainbow-strong-7: rgba(129, 140, 248, 0.3);
 }
 
-* {
-  box-sizing: border-box;
+@media (prefers-color-scheme: light) {
+  :root:not([data-tone="dark"]) {
+    --ce-bg: #f3f6fb;
+    --ce-bg-elevated: #ffffff;
+    --ce-surface: #ffffff;
+    --ce-surface-muted: #ecf1f8;
+    --ce-surface-hover: #e1e8f3;
+    --ce-border: #d5dfee;
+    --ce-border-strong: #bac8de;
+    --ce-text: #111827;
+    --ce-text-muted: #52627c;
+    --ce-accent: #3d8e14;
+    --ce-accent-hover: #337710;
+    --ce-accent-ink: #ffffff;
+    --ce-accent-soft: rgba(61, 142, 20, 0.11);
+    --ce-accent-border: rgba(61, 142, 20, 0.34);
+    --ce-amber: #b45309;
+    --ce-amber-soft: #fef3c7;
+    --ce-rose: #be123c;
+    --ce-rose-soft: #ffe4e6;
+    --ce-sky: #0369a1;
+    --ce-sky-soft: #e0f2fe;
+    --ce-asm-label: #0369a1;
+    --ce-asm-comment: #6b7b94;
+    --ce-asm-mnemonic: #15803d;
+
+    --ce-rainbow-0: rgba(61, 142, 20, 0.11);
+    --ce-rainbow-1: rgba(2, 132, 199, 0.11);
+    --ce-rainbow-2: rgba(147, 51, 234, 0.1);
+    --ce-rainbow-3: rgba(217, 119, 6, 0.11);
+    --ce-rainbow-4: rgba(219, 39, 119, 0.1);
+    --ce-rainbow-5: rgba(13, 148, 136, 0.11);
+    --ce-rainbow-6: rgba(234, 88, 12, 0.1);
+    --ce-rainbow-7: rgba(79, 70, 229, 0.1);
+
+    --ce-rainbow-strong-0: rgba(61, 142, 20, 0.25);
+    --ce-rainbow-strong-1: rgba(2, 132, 199, 0.24);
+    --ce-rainbow-strong-2: rgba(147, 51, 234, 0.22);
+    --ce-rainbow-strong-3: rgba(217, 119, 6, 0.25);
+    --ce-rainbow-strong-4: rgba(219, 39, 119, 0.22);
+    --ce-rainbow-strong-5: rgba(13, 148, 136, 0.24);
+    --ce-rainbow-strong-6: rgba(234, 88, 12, 0.23);
+    --ce-rainbow-strong-7: rgba(79, 70, 229, 0.22);
+  }
 }
 
 html,
@@ -136,62 +98,25 @@ body,
   margin: 0;
   padding: 0;
   background-color: var(--ce-bg);
-  color: var(--ce-ink);
-  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  color: var(--ce-text);
+  font-family:
+    'Segoe UI Variable Display',
+    'Inter',
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
 .ce-mono {
-  font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--ce-mono);
 }
 
-/* Rainbow line tints */
-.ce-rb-0 { background-color: var(--ce-rb-0); }
-.ce-rb-1 { background-color: var(--ce-rb-1); }
-.ce-rb-2 { background-color: var(--ce-rb-2); }
-.ce-rb-3 { background-color: var(--ce-rb-3); }
-.ce-rb-4 { background-color: var(--ce-rb-4); }
-.ce-rb-5 { background-color: var(--ce-rb-5); }
-.ce-rb-6 { background-color: var(--ce-rb-6); }
-.ce-rb-7 { background-color: var(--ce-rb-7); }
-.ce-rb-8 { background-color: var(--ce-rb-8); }
-.ce-rb-9 { background-color: var(--ce-rb-9); }
-.ce-rb-10 { background-color: var(--ce-rb-10); }
-.ce-rb-11 { background-color: var(--ce-rb-11); }
-
-.ce-rb-active {
-  box-shadow: inset 3px 0 0 var(--ce-highlight-outline), inset 0 1px 0 rgba(96, 165, 250, 0.35), inset 0 -1px 0 rgba(96, 165, 250, 0.35);
-  filter: brightness(1.06);
-}
-
-/* Synchronized source editor backdrop + transparent textarea overlay */
-.ce-editor-textarea {
-  color: transparent;
-  caret-color: var(--ce-ink);
-  background: transparent;
-  resize: none;
-  outline: none;
-  white-space: pre;
-  overflow-wrap: normal;
-  tab-size: 4;
-}
-
-.ce-editor-textarea::selection {
-  background: rgba(59, 130, 246, 0.28);
-}
-
-/* Custom subtle scrollbars */
-::-webkit-scrollbar {
-  width: 9px;
-  height: 9px;
-}
-::-webkit-scrollbar-track {
-  background: var(--ce-surface-alt);
-}
-::-webkit-scrollbar-thumb {
-  background: var(--ce-border-strong);
-  border-radius: 5px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--ce-ink-subtle);
+.ce-copilot-output {
+  flex-shrink: 0;
+  max-height: 280px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }

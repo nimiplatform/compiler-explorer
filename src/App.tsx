@@ -1,463 +1,662 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { AiTutorDrawer } from '@/components/AiTutorDrawer';
-import { AssemblyPane } from '@/components/AssemblyPane';
-import { CfgGraphPane } from '@/components/CfgGraphPane';
-import { OptDiffPane } from '@/components/OptDiffPane';
-import { SnippetSidebar } from '@/components/SnippetSidebar';
-import { SourceEditorPane } from '@/components/SourceEditorPane';
-import { TopToolbar } from '@/components/TopToolbar';
-import { compileSource } from '@/core/compiler';
-import { BUILTIN_SNIPPETS } from '@/core/presets';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  loadWorkspace,
-  parseCeJsonImport,
-  saveWorkspace,
-  serializeAssemblyFile,
-  serializeCeJson,
-} from '@/core/storage';
-import type {
-  CodeSnippet,
-  OptLevel,
-  SourceLanguage,
-  TargetArch,
-  ThemePreference,
-  WorkbenchView,
-  WorkspaceState,
-} from '@/core/types';
+  AlertCircle,
+  Loader2,
+  Play,
+  Power,
+  RefreshCw,
+  Search,
+  Server,
+  Sparkles,
+} from 'lucide-react';
+import {
+  compileSource,
+  fetchCompilersForLanguage,
+  fetchFormats,
+  fetchLanguages,
+  formatSource,
+  getCeHostBridge,
+} from '@/core/ce-api';
+import {
+  DEFAULT_CE_FILTERS,
+  type CeCompileFilters,
+  type CeCompileResponse,
+  type CeCompiler,
+  type CeFormatter,
+  type CeLanguage,
+  type ConnectedCeSession,
+} from '@/core/ce-types';
 import { attachPassiveNimiLifecycle } from '@/nimi/runtime';
-import { attachCeSnippetsIntegrationProvider } from '@/nimi/snippets-provider';
-import {
-  createSnippetFromTutorSuggestion,
-  type AsmTutorSuggestion,
-} from '@/nimi/tutor';
+import { AssemblyCopilotDrawer } from './components/AssemblyCopilotDrawer';
+import { AssemblyViewerPane } from './components/AssemblyViewerPane';
+import { CeLogo } from './components/CeLogo';
+import { ConnectServerView } from './components/ConnectServerView';
+import { SourceEditorPane } from './components/SourceEditorPane';
 
-function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-}
-
-function detectSystemDark(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return false;
+function defaultFlagsForLanguage(languageId: string): string {
+  const lower = languageId.toLowerCase();
+  if (lower === 'c++' || lower === 'c') {
+    return '-O2';
   }
-  return window.matchMedia('(prefers-color-scheme: dark)').matches;
-}
-
-function starterTemplate(title: string, lang: SourceLanguage): string {
-  const safeName =
-    title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')
-      .replace(/^_+|_+$/g, '') || 'custom_fn';
-
-  if (lang === 'rust') {
-    return `// ${title}
-pub fn ${safeName}(x: i32, y: i32) -> i32 {
-    let scaled = x * 8;
-    let sum = scaled + y + (3 + 4);
-    sum
-}
-`;
+  if (lower === 'rust') {
+    return '-C opt-level=2';
   }
-  return `// ${title}
-int ${safeName}(int x, int y) {
-    int scaled = x * 8;
-    int sum = scaled + y + (3 + 4);
-    return sum;
-}
-`;
+  return '';
 }
 
-export function App() {
-  const [workspace, setWorkspace] = useState<WorkspaceState>(() => loadWorkspace());
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [aiOpen, setAiOpen] = useState(false);
-  const [hoveredLine, setHoveredLine] = useState<number | null>(null);
-  const [pinnedLine, setPinnedLine] = useState<number | null>(null);
-  const [systemDark, setSystemDark] = useState<boolean>(() => detectSystemDark());
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+export const App: React.FC = () => {
+  const [booting, setBooting] = useState(true);
+  const [session, setSession] = useState<ConnectedCeSession | null>(null);
+  const [switchingServer, setSwitchingServer] = useState(false);
 
-  const importInputRef = useRef<HTMLInputElement>(null);
-  const workspaceRef = useRef(workspace);
-  workspaceRef.current = workspace;
+  const [languages, setLanguages] = useState<readonly CeLanguage[]>([]);
+  const [formatters, setFormatters] = useState<readonly CeFormatter[]>([]);
+  const [selectedLangId, setSelectedLangId] = useState('');
+  const [compilers, setCompilers] = useState<readonly CeCompiler[]>([]);
+  const [compilerQuery, setCompilerQuery] = useState('');
+  const [selectedCompilerId, setSelectedCompilerId] = useState('');
+  const [userArguments, setUserArguments] = useState('-O2');
+  const [source, setSource] = useState('');
+  const [filters, setFilters] = useState<CeCompileFilters>(DEFAULT_CE_FILTERS);
 
-  // Persist workspace locally on every update
+  const [loadingLanguages, setLoadingLanguages] = useState(false);
+  const [loadingCompilers, setLoadingCompilers] = useState(false);
+  const [compiling, setCompiling] = useState(false);
+  const [formatting, setFormatting] = useState(false);
+  const [compileResult, setCompileResult] = useState<CeCompileResponse | null>(null);
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [compileError, setCompileError] = useState<string | null>(null);
+
+  const [hoveredSourceLine, setHoveredSourceLine] = useState<number | null>(null);
+  const [lockedSourceLine, setLockedSourceLine] = useState<number | null>(null);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+
+  const compileAbortRef = useRef<AbortController | null>(null);
+
   useEffect(() => {
-    saveWorkspace(workspace);
-  }, [workspace]);
-
-  // Respect system surface_tone: auto
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
-    mq.addEventListener?.('change', onChange);
-    return () => mq.removeEventListener?.('change', onChange);
-  }, []);
-
-  const resolvedDark =
-    workspace.theme === 'dark' || (workspace.theme === 'auto' && systemDark);
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', resolvedDark ? 'dark' : 'light');
-  }, [resolvedDark]);
-
-  // Passively wire Nimi lifecycle (retains local state on transient disconnect)
-  // and `io.github.nimiplatform.compiler_explorer.snippets.v1` integration provider.
-  useEffect(() => {
-    const detachLifecycle = attachPassiveNimiLifecycle({
-      onTransientDisconnect: () => {
-        // Local code, snippets, and compiler settings are preserved intact.
-      },
-    });
-    const detachIntegration = attachCeSnippetsIntegrationProvider({
-      store: {
-        readWorkspace: () => workspaceRef.current,
-      },
-    });
+    const detach = attachPassiveNimiLifecycle();
     return () => {
-      detachLifecycle();
-      detachIntegration();
+      detach();
     };
   }, []);
 
-  // Auto-dismiss transient export/import notice
   useEffect(() => {
-    if (!statusNotice) return;
-    const timer = window.setTimeout(() => setStatusNotice(null), 3200);
-    return () => window.clearTimeout(timer);
-  }, [statusNotice]);
+    let active = true;
+    const loadSaved = async () => {
+      try {
+        const host = getCeHostBridge();
+        if (host) {
+          const saved = await host.getConnection();
+          if (active && saved) {
+            setSession(saved);
+          }
+        }
+      } finally {
+        if (active) {
+          setBooting(false);
+        }
+      }
+    };
+    void loadSaved();
+    return () => {
+      active = false;
+    };
+  }, []);
 
-  const activeSnippet: CodeSnippet = useMemo(() => {
-    return (
-      workspace.snippets.find((s) => s.id === workspace.activeSnippetId) ??
-      workspace.snippets[0] ??
-      BUILTIN_SNIPPETS[0]!
-    );
-  }, [workspace.snippets, workspace.activeSnippetId]);
-
-  const compiled = useMemo(
-    () =>
-      compileSource(activeSnippet.code, {
-        arch: workspace.arch,
-        optLevel: workspace.optLevel,
-      }),
-    [activeSnippet.code, workspace.arch, workspace.optLevel],
+  const selectedLanguage = useMemo(
+    () => languages.find((l) => l.id === selectedLangId) ?? null,
+    [languages, selectedLangId],
   );
 
-  const activeSourceLine = hoveredLine ?? pinnedLine;
+  const selectedCompiler = useMemo(
+    () => compilers.find((c) => c.id === selectedCompilerId) ?? null,
+    [compilers, selectedCompilerId],
+  );
 
-  const updateActiveSnippet = (patch: Partial<CodeSnippet>) => {
-    const now = new Date().toISOString();
-    setWorkspace((prev) => ({
-      ...prev,
-      snippets: prev.snippets.map((s) =>
-        s.id === activeSnippet.id ? { ...s, ...patch, updatedAt: now } : s,
-      ),
-    }));
-  };
-
-  const handleSelectSnippet = (id: string) => {
-    setPinnedLine(null);
-    setHoveredLine(null);
-    setWorkspace((prev) => ({
-      ...prev,
-      activeSnippetId: id,
-    }));
-  };
-
-  const handleCreateSnippet = (title: string, language: SourceLanguage) => {
-    const now = new Date().toISOString();
-    const created: CodeSnippet = {
-      id: `snippet-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
-      title,
-      language,
-      description: 'Custom local snippet',
-      code: starterTemplate(title, language),
-      builtin: false,
-      createdAt: now,
-      updatedAt: now,
-    };
-    setWorkspace((prev) => ({
-      ...prev,
-      snippets: [created, ...prev.snippets],
-      activeSnippetId: created.id,
-    }));
-    setStatusNotice(`Created snippet "${title}"`);
-  };
-
-  const handleDuplicateSnippet = (id: string) => {
-    const src = workspace.snippets.find((s) => s.id === id);
-    if (!src) return;
-    const now = new Date().toISOString();
-    const copy: CodeSnippet = {
-      ...src,
-      id: `snippet-copy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
-      title: `${src.title} (Copy)`,
-      builtin: false,
-      createdAt: now,
-      updatedAt: now,
-    };
-    setWorkspace((prev) => ({
-      ...prev,
-      snippets: [copy, ...prev.snippets],
-      activeSnippetId: copy.id,
-    }));
-    setStatusNotice(`Saved copy "${copy.title}"`);
-  };
-
-  const handleDeleteSnippet = (id: string) => {
-    setWorkspace((prev) => {
-      if (prev.snippets.length <= 1) return prev;
-      const remaining = prev.snippets.filter((s) => s.id !== id);
-      const nextActive =
-        prev.activeSnippetId === id ? remaining[0]!.id : prev.activeSnippetId;
-      return {
-        ...prev,
-        snippets: remaining,
-        activeSnippetId: nextActive,
-      };
-    });
-  };
-
-  const handleResetBuiltins = () => {
-    setWorkspace((prev) => {
-      const customOnly = prev.snippets.filter((s) => !s.builtin);
-      const restored = [...BUILTIN_SNIPPETS.map((s) => ({ ...s })), ...customOnly];
-      return {
-        ...prev,
-        snippets: restored,
-        activeSnippetId: restored[0]!.id,
-      };
-    });
-    setStatusNotice('Restored all 5 default Godbolt benchmarks');
-  };
-
-  const handleCycleTheme = () => {
-    const order: ThemePreference[] = ['auto', 'light', 'dark'];
-    setWorkspace((prev) => ({
-      ...prev,
-      theme: order[(order.indexOf(prev.theme) + 1) % order.length]!,
-    }));
-  };
-
-  const handleExportAsm = () => {
-    const slug = activeSnippet.title
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || 'output';
-    const ext = workspace.arch === 'wasm32' ? 'wat' : 's';
-    downloadTextFile(
-      `${slug}-${workspace.arch}-${workspace.optLevel}.${ext}`,
-      serializeAssemblyFile(activeSnippet, compiled),
+  const filteredCompilers = useMemo(() => {
+    const needle = compilerQuery.trim().toLowerCase();
+    if (!needle) {
+      return compilers;
+    }
+    const matches = compilers.filter(
+      (c) =>
+        c.name.toLowerCase().includes(needle)
+        || c.id.toLowerCase().includes(needle)
+        || (c.semver?.toLowerCase().includes(needle) ?? false)
+        || (c.instructionSet?.toLowerCase().includes(needle) ?? false),
     );
-    setStatusNotice(`Exported assembly (.${ext})`);
-  };
+    if (selectedCompiler && !matches.some((c) => c.id === selectedCompiler.id)) {
+      return [selectedCompiler, ...matches];
+    }
+    return matches;
+  }, [compilers, compilerQuery, selectedCompiler]);
 
-  const handleExportJson = () => {
-    downloadTextFile(
-      'compiler-explorer-snippets.ce.json',
-      serializeCeJson(workspace),
-      'application/json;charset=utf-8',
-    );
-    setStatusNotice('Exported .ce.json workspace bundle');
-  };
+  const mappedSourceLines = useMemo(() => {
+    const set = new Set<number>();
+    if (compileResult) {
+      for (const line of compileResult.asm) {
+        if (line.source?.line && line.source.mainsource !== false) {
+          set.add(line.source.line);
+        }
+      }
+    }
+    return set;
+  }, [compileResult]);
 
-  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    const text = await file.text();
-    const res = parseCeJsonImport(text, workspace);
-    if (!res.ok) {
-      setStatusNotice(res.error);
+  const activeSourceLine = hoveredSourceLine ?? lockedSourceLine;
+
+  const runCompile = useCallback(
+    async (overrides?: {
+      readonly compilerId?: string;
+      readonly source?: string;
+      readonly userArguments?: string;
+      readonly languageId?: string;
+      readonly filters?: CeCompileFilters;
+    }) => {
+      if (!session) return;
+      const targetCompilerId = overrides?.compilerId ?? selectedCompilerId;
+      const targetSource = overrides?.source ?? source;
+      const targetArgs = overrides?.userArguments ?? userArguments;
+      const targetLang = overrides?.languageId ?? selectedLangId;
+      const targetFilters = overrides?.filters ?? filters;
+
+      if (!targetCompilerId) {
+        return;
+      }
+
+      compileAbortRef.current?.abort();
+      const controller = new AbortController();
+      compileAbortRef.current = controller;
+
+      setCompiling(true);
+      setCompileError(null);
+      try {
+        const result = await compileSource(
+          session,
+          {
+            compilerId: targetCompilerId,
+            source: targetSource,
+            userArguments: targetArgs,
+            languageId: targetLang || undefined,
+            filters: targetFilters,
+          },
+          globalThis.fetch,
+          controller.signal,
+        );
+        if (!controller.signal.aborted) {
+          setCompileResult(result);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setCompileError(
+            error instanceof Error
+              ? error.message
+              : 'Compilation request failed against connected Compiler Explorer server.',
+          );
+        }
+      } finally {
+        if (compileAbortRef.current === controller) {
+          compileAbortRef.current = null;
+          setCompiling(false);
+        }
+      }
+    },
+    [filters, selectedCompilerId, selectedLangId, session, source, userArguments],
+  );
+
+  useEffect(() => {
+    if (!session) {
       return;
     }
-    setWorkspace(res.next);
-    setStatusNotice(`Imported ${res.importedCount} snippet(s) from ${file.name}`);
+    const controller = new AbortController();
+    setLoadingLanguages(true);
+    setServerError(null);
+    setLanguages([]);
+    setCompilers([]);
+    setCompileResult(null);
+    setCompileError(null);
+    setLockedSourceLine(null);
+
+    const bootstrapServerData = async () => {
+      try {
+        const [liveLanguages, liveFormats] = await Promise.all([
+          fetchLanguages(session, globalThis.fetch, controller.signal),
+          fetchFormats(session, globalThis.fetch, controller.signal).catch(() => []),
+        ]);
+        if (controller.signal.aborted) return;
+
+        setLanguages(liveLanguages);
+        setFormatters(liveFormats);
+
+        const initialLang =
+          liveLanguages.find((l) => l.id === 'c++')
+          ?? liveLanguages.find((l) => l.id === 'c')
+          ?? liveLanguages[0];
+
+        if (initialLang) {
+          setSelectedLangId(initialLang.id);
+          setSource(initialLang.example);
+          setUserArguments(defaultFlagsForLanguage(initialLang.id));
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setServerError(
+            error instanceof Error
+              ? error.message
+              : 'Failed to fetch languages from Compiler Explorer server.',
+          );
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingLanguages(false);
+        }
+      }
+    };
+
+    void bootstrapServerData();
+    return () => {
+      controller.abort();
+    };
+  }, [session]);
+
+  useEffect(() => {
+    if (!session || !selectedLangId) {
+      return;
+    }
+    const controller = new AbortController();
+    setLoadingCompilers(true);
+    setServerError(null);
+    setCompilerQuery('');
+
+    const loadCompilers = async () => {
+      try {
+        const liveCompilers = await fetchCompilersForLanguage(
+          session,
+          selectedLangId,
+          globalThis.fetch,
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+
+        setCompilers(liveCompilers);
+        const langObj = languages.find((l) => l.id === selectedLangId);
+        const preferred =
+          (langObj?.defaultCompiler
+            ? liveCompilers.find((c) => c.id === langObj.defaultCompiler)
+            : undefined) ?? liveCompilers[0];
+
+        if (preferred) {
+          setSelectedCompilerId(preferred.id);
+          const initialSource = langObj?.example ?? source;
+          const initialArgs = defaultFlagsForLanguage(selectedLangId);
+          if (initialSource.trim()) {
+            setCompiling(true);
+            setCompileError(null);
+            try {
+              const firstResult = await compileSource(
+                session,
+                {
+                  compilerId: preferred.id,
+                  source: initialSource,
+                  userArguments: initialArgs,
+                  languageId: selectedLangId,
+                  filters,
+                },
+                globalThis.fetch,
+                controller.signal,
+              );
+              if (!controller.signal.aborted) {
+                setCompileResult(firstResult);
+              }
+            } catch (compileErr) {
+              if (!controller.signal.aborted) {
+                setCompileError(
+                  compileErr instanceof Error ? compileErr.message : 'Initial compilation failed.',
+                );
+              }
+            } finally {
+              if (!controller.signal.aborted) {
+                setCompiling(false);
+              }
+            }
+          }
+        } else {
+          setSelectedCompilerId('');
+          setCompileResult(null);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setServerError(
+            error instanceof Error
+              ? error.message
+              : `Failed to load compilers for ${selectedLangId}.`,
+          );
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoadingCompilers(false);
+        }
+      }
+    };
+
+    void loadCompilers();
+    return () => {
+      controller.abort();
+    };
+    // Intentionally triggered when connected server or selected language changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session, selectedLangId]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'a') {
+        if (session && !switchingServer) {
+          event.preventDefault();
+          setCopilotOpen((prev) => !prev);
+        }
+      } else if (event.key === 'Escape' && copilotOpen) {
+        setCopilotOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [copilotOpen, session, switchingServer]);
+
+  const handleLanguageChange = (nextLangId: string) => {
+    const langObj = languages.find((l) => l.id === nextLangId);
+    setSelectedLangId(nextLangId);
+    setLockedSourceLine(null);
+    setCompileResult(null);
+    if (langObj) {
+      setSource(langObj.example);
+      setUserArguments(defaultFlagsForLanguage(langObj.id));
+    }
   };
 
-  const handleApplyAiSuggestion = (suggestion: AsmTutorSuggestion) => {
-    const created = createSnippetFromTutorSuggestion(suggestion, activeSnippet);
-    setWorkspace((prev) => ({
-      ...prev,
-      snippets: [created, ...prev.snippets],
-      activeSnippetId: created.id,
-      optLevel: suggestion.recommendedOpt ?? prev.optLevel,
-      activeView: 'workbench',
-    }));
-    setPinnedLine(null);
-    setStatusNotice(`Loaded optimized snippet "${created.title}"`);
+  const handleCompilerChange = (nextCompilerId: string) => {
+    setSelectedCompilerId(nextCompilerId);
+    void runCompile({ compilerId: nextCompilerId });
   };
+
+  const handleToggleFilter = (key: keyof CeCompileFilters) => {
+    const nextFilters: CeCompileFilters = {
+      ...filters,
+      [key]: !filters[key],
+    };
+    setFilters(nextFilters);
+    void runCompile({ filters: nextFilters });
+  };
+
+  const handleFormatSource = async (formatter: CeFormatter) => {
+    if (!session || formatting) return;
+    setFormatting(true);
+    setCompileError(null);
+    try {
+      const formatted = await formatSource(session, formatter.name, {
+        source,
+        base: formatter.styles[0] ?? 'LLVM',
+      });
+      if (formatted.exit === 0 && formatted.answer) {
+        setSource(formatted.answer);
+      } else {
+        setCompileError(`Formatter ${formatter.name} exited with code ${formatted.exit}.`);
+      }
+    } catch (error) {
+      setCompileError(
+        error instanceof Error ? error.message : `Formatter ${formatter.name} request failed.`,
+      );
+    } finally {
+      setFormatting(false);
+    }
+  };
+
+  const handleDisconnect = async () => {
+    compileAbortRef.current?.abort();
+    const host = getCeHostBridge();
+    await host?.disconnect().catch(() => undefined);
+    setSession(null);
+    setSwitchingServer(false);
+    setCopilotOpen(false);
+    setLanguages([]);
+    setCompilers([]);
+    setCompileResult(null);
+    setServerError(null);
+    setCompileError(null);
+  };
+
+  if (booting) {
+    return (
+      <div className="flex h-full items-center justify-center gap-2 text-sm text-[var(--ce-text-muted)]">
+        <Loader2 className="h-4 w-4 animate-spin text-[var(--ce-accent)]" />
+        Loading Compiler Explorer Companion...
+      </div>
+    );
+  }
+
+  if (!session || switchingServer) {
+    return (
+      <ConnectServerView
+        initialServerUrl={session?.serverUrl}
+        onConnected={(nextSession) => {
+          setSession(nextSession);
+          setSwitchingServer(false);
+        }}
+        onCancelSwitch={session ? () => setSwitchingServer(false) : undefined}
+      />
+    );
+  }
 
   return (
-    <div
-      className="h-full flex flex-col overflow-hidden"
-      style={{ backgroundColor: 'var(--ce-bg)', color: 'var(--ce-ink)' }}
-    >
-      <TopToolbar
-        snippetCount={workspace.snippets.length}
-        activeSnippetTitle={activeSnippet.title}
-        arch={workspace.arch}
-        optLevel={workspace.optLevel}
-        activeView={workspace.activeView}
-        theme={workspace.theme}
-        resolvedDark={resolvedDark}
-        sidebarOpen={sidebarOpen}
-        aiOpen={aiOpen}
-        onToggleSidebar={() => setSidebarOpen((v) => !v)}
-        onChangeArch={(arch: TargetArch) => setWorkspace((p) => ({ ...p, arch }))}
-        onChangeOpt={(optLevel: OptLevel) =>
-          setWorkspace((p) => ({
-            ...p,
-            optLevel,
-            diffCompareOpt: optLevel === 'O0' ? p.diffCompareOpt : optLevel,
-          }))
-        }
-        onChangeView={(activeView: WorkbenchView) =>
-          setWorkspace((p) => ({ ...p, activeView }))
-        }
-        onCycleTheme={handleCycleTheme}
-        onExportAsm={handleExportAsm}
-        onExportJson={handleExportJson}
-        onTriggerImport={() => importInputRef.current?.click()}
-        onToggleAi={() => setAiOpen((v) => !v)}
-      />
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--ce-bg)] text-[var(--ce-text)]">
+      <header className="flex flex-wrap items-center gap-2 border-b border-[var(--ce-border)] bg-[var(--ce-surface)] px-3 py-2">
+        <div className="flex items-center gap-2 pr-1">
+          <CeLogo size={24} />
+          <span className="text-sm font-bold tracking-tight text-[var(--ce-text)]">
+            Compiler Explorer
+          </span>
+        </div>
 
-      <input
-        ref={importInputRef}
-        type="file"
-        accept=".json,.ce.json,application/json"
-        className="hidden"
-        aria-hidden="true"
-        onChange={(e) => void handleImportFile(e)}
-      />
+        <button
+          type="button"
+          onClick={() => setSwitchingServer(true)}
+          title={`Connected to ${session.serverUrl} — click to switch Compiler Explorer server`}
+          className="inline-flex max-w-[200px] items-center gap-1.5 rounded-lg border border-[var(--ce-border)] bg-[var(--ce-bg-elevated)] px-2.5 py-1 text-xs font-medium text-[var(--ce-text-muted)] hover:border-[var(--ce-accent-border)] hover:text-[var(--ce-text)]"
+        >
+          <Server className="h-3.5 w-3.5 shrink-0 text-[var(--ce-accent)]" />
+          <span className="truncate">{session.serverLabel}</span>
+        </button>
 
-      {/* Main Workbench Area */}
-      <div className="flex-1 min-h-0 flex overflow-hidden relative">
-        {sidebarOpen && (
-          <SnippetSidebar
-            snippets={workspace.snippets}
-            activeSnippetId={activeSnippet.id}
-            onSelect={handleSelectSnippet}
-            onCreateNew={handleCreateSnippet}
-            onDuplicate={handleDuplicateSnippet}
-            onDelete={handleDeleteSnippet}
-            onResetBuiltins={handleResetBuiltins}
-            onClose={() => setSidebarOpen(false)}
-          />
-        )}
+        <div className="h-5 w-px bg-[var(--ce-border)]" />
 
-        <main className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-          {workspace.activeView === 'workbench' && (
-            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 overflow-hidden">
-              <SourceEditorPane
-                snippet={activeSnippet}
-                allSnippets={workspace.snippets}
-                sourceLineColor={compiled.sourceLineColor}
-                activeSourceLine={activeSourceLine}
-                diagnostics={compiled.diagnostics}
-                onChangeCode={(code) => updateActiveSnippet({ code })}
-                onChangeLanguage={(language) => updateActiveSnippet({ language })}
-                onSelectSnippet={handleSelectSnippet}
-                onSaveAsCustom={() => handleDuplicateSnippet(activeSnippet.id)}
-                onHoverLine={setHoveredLine}
-                onClickLine={(line) =>
-                  setPinnedLine((prev) => (prev === line ? null : line))
-                }
-              />
-
-              <AssemblyPane
-                result={compiled}
-                activeSourceLine={activeSourceLine}
-                onHoverSourceLine={setHoveredLine}
-                onClickSourceLine={(line) =>
-                  setPinnedLine((prev) => (prev === line ? null : line))
-                }
-              />
-            </div>
+        <label htmlFor="ce-language-select" className="sr-only">
+          Language
+        </label>
+        <select
+          id="ce-language-select"
+          value={selectedLangId}
+          disabled={loadingLanguages || languages.length === 0}
+          onChange={(e) => handleLanguageChange(e.target.value)}
+          className="rounded-lg border border-[var(--ce-border-strong)] bg-[var(--ce-bg-elevated)] px-2.5 py-1.5 text-xs font-semibold text-[var(--ce-text)] focus:border-[var(--ce-accent)] focus:outline-none disabled:opacity-50"
+        >
+          {languages.length === 0 ? (
+            <option value="">{loadingLanguages ? 'Loading languages...' : 'No languages'}</option>
+          ) : (
+            languages.map((lang) => (
+              <option key={lang.id} value={lang.id}>
+                {lang.name}
+              </option>
+            ))
           )}
+        </select>
 
-          {workspace.activeView === 'diff' && (
-            <OptDiffPane
-              source={activeSnippet.code}
-              arch={workspace.arch}
-              baselineOpt={workspace.diffBaselineOpt}
-              compareOpt={workspace.diffCompareOpt}
-              onChangeBaseline={(diffBaselineOpt) =>
-                setWorkspace((p) => ({ ...p, diffBaselineOpt }))
-              }
-              onChangeCompare={(diffCompareOpt) =>
-                setWorkspace((p) => ({ ...p, diffCompareOpt }))
-              }
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <div className="relative hidden w-36 sm:block">
+            <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ce-text-muted)]" />
+            <input
+              type="search"
+              aria-label="Filter compilers"
+              value={compilerQuery}
+              onChange={(e) => setCompilerQuery(e.target.value)}
+              placeholder="Filter compilers..."
+              className="w-full rounded-lg border border-[var(--ce-border)] bg-[var(--ce-bg-elevated)] py-1.5 pl-7 pr-2 text-xs text-[var(--ce-text)] placeholder:text-[var(--ce-text-muted)]/60 focus:border-[var(--ce-accent)] focus:outline-none"
             />
-          )}
+          </div>
 
-          {workspace.activeView === 'cfg' && (
-            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
-              <div className="lg:col-span-5 min-h-0 overflow-hidden">
-                <SourceEditorPane
-                  snippet={activeSnippet}
-                  allSnippets={workspace.snippets}
-                  sourceLineColor={compiled.sourceLineColor}
-                  activeSourceLine={activeSourceLine}
-                  diagnostics={compiled.diagnostics}
-                  onChangeCode={(code) => updateActiveSnippet({ code })}
-                  onChangeLanguage={(language) => updateActiveSnippet({ language })}
-                  onSelectSnippet={handleSelectSnippet}
-                  onSaveAsCustom={() => handleDuplicateSnippet(activeSnippet.id)}
-                  onHoverLine={setHoveredLine}
-                  onClickLine={(line) =>
-                    setPinnedLine((prev) => (prev === line ? null : line))
-                  }
-                />
-              </div>
-              <div className="lg:col-span-7 min-h-0 overflow-hidden">
-                <CfgGraphPane
-                  cfg={compiled.cfg}
-                  compilerLabel={compiled.compilerLabel}
-                  flags={compiled.flags}
-                  activeSourceLine={activeSourceLine}
-                  onSelectSourceLine={setPinnedLine}
-                />
-              </div>
-            </div>
-          )}
-        </main>
+          <label htmlFor="ce-compiler-select" className="sr-only">
+            Compiler
+          </label>
+          <select
+            id="ce-compiler-select"
+            value={selectedCompilerId}
+            disabled={loadingCompilers || filteredCompilers.length === 0}
+            onChange={(e) => handleCompilerChange(e.target.value)}
+            className="min-w-[180px] max-w-[300px] flex-1 rounded-lg border border-[var(--ce-border-strong)] bg-[var(--ce-bg-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--ce-text)] focus:border-[var(--ce-accent)] focus:outline-none disabled:opacity-50"
+          >
+            {filteredCompilers.length === 0 ? (
+              <option value="">
+                {loadingCompilers ? 'Loading compilers...' : 'No matching compilers'}
+              </option>
+            ) : (
+              filteredCompilers.map((compiler) => (
+                <option key={compiler.id} value={compiler.id}>
+                  {compiler.name}
+                </option>
+              ))
+            )}
+          </select>
 
-        <AiTutorDrawer
-          open={aiOpen}
-          snippet={activeSnippet}
-          compiled={compiled}
-          arch={workspace.arch}
-          optLevel={workspace.optLevel}
-          onClose={() => setAiOpen(false)}
-          onApplySuggestion={handleApplyAiSuggestion}
+          <label htmlFor="ce-flags-input" className="sr-only">
+            Compiler flags
+          </label>
+          <input
+            id="ce-flags-input"
+            type="text"
+            value={userArguments}
+            onChange={(e) => setUserArguments(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void runCompile();
+              }
+            }}
+            placeholder="Compiler flags (e.g. -O2 -Wall)"
+            className="ce-mono min-w-[140px] flex-1 rounded-lg border border-[var(--ce-border-strong)] bg-[var(--ce-bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--ce-text)] placeholder:text-[var(--ce-text-muted)]/60 focus:border-[var(--ce-accent)] focus:outline-none"
+          />
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void runCompile()}
+          disabled={compiling || !selectedCompilerId}
+          title="Compile source on connected Compiler Explorer server (Ctrl+Enter)"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--ce-accent)] px-3.5 py-1.5 text-xs font-bold text-[var(--ce-accent-ink)] shadow-sm hover:bg-[var(--ce-accent-hover)] disabled:opacity-50"
+        >
+          {compiling ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Play className="h-3.5 w-3.5" />
+          )}
+          Compile
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setCopilotOpen(true)}
+          title="Open Assembly & Optimization Copilot (Alt+A)"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--ce-accent-border)] bg-[var(--ce-accent-soft)] px-3 py-1.5 text-xs font-semibold text-[var(--ce-accent)] hover:opacity-90"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          Copilot
+        </button>
+
+        <button
+          type="button"
+          onClick={() => void handleDisconnect()}
+          title="Disconnect and remove saved server origin"
+          aria-label="Disconnect server"
+          className="inline-flex items-center gap-1 rounded-lg border border-[var(--ce-border)] bg-[var(--ce-surface-muted)] px-2.5 py-1.5 text-xs font-medium text-[var(--ce-text-muted)] hover:border-rose-500/40 hover:bg-[var(--ce-rose-soft)] hover:text-[var(--ce-rose)]"
+        >
+          <Power className="h-3.5 w-3.5" />
+          <span className="hidden xl:inline">Disconnect</span>
+        </button>
+      </header>
+
+      {serverError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-3 border-b border-rose-500/35 bg-[var(--ce-rose-soft)] px-4 py-2 text-xs text-[var(--ce-rose)]"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            {serverError}
+          </span>
+          <button
+            type="button"
+            onClick={() => setSession({ ...session })}
+            className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 px-2 py-1 text-[11px] font-semibold hover:bg-rose-500/10"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Retry
+          </button>
+        </div>
+      )}
+
+      <main className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <SourceEditorPane
+          language={selectedLanguage}
+          source={source}
+          mappedSourceLines={mappedSourceLines}
+          activeSourceLine={activeSourceLine}
+          lockedSourceLine={lockedSourceLine}
+          formatters={formatters}
+          formatting={formatting}
+          onChangeSource={setSource}
+          onHoverSourceLine={setHoveredSourceLine}
+          onToggleLockSourceLine={(line) =>
+            setLockedSourceLine((prev) => (prev === line ? null : line))
+          }
+          onResetExample={() => {
+            if (selectedLanguage?.example) {
+              setSource(selectedLanguage.example);
+            }
+          }}
+          onFormatSource={(formatter) => void handleFormatSource(formatter)}
+          onCompileShortcut={() => void runCompile()}
         />
 
-        {/* Subtle transient toast for local export/import/save actions */}
-        {statusNotice && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="fixed bottom-4 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full text-xs font-medium shadow-lg border z-40"
-            style={{
-              backgroundColor: 'var(--ce-toolbar)',
-              borderColor: 'var(--ce-accent)',
-              color: 'var(--ce-ink)',
-            }}
-          >
-            {statusNotice}
-          </div>
-        )}
-      </div>
+        <AssemblyViewerPane
+          compilerName={selectedCompiler?.name ?? ''}
+          compilerId={selectedCompilerId}
+          compileResult={compileResult}
+          compiling={compiling}
+          compileError={compileError}
+          filters={filters}
+          activeSourceLine={activeSourceLine}
+          onToggleFilter={handleToggleFilter}
+          onHoverSourceLine={setHoveredSourceLine}
+          onToggleLockSourceLine={(line) =>
+            setLockedSourceLine((prev) => (prev === line ? null : line))
+          }
+        />
+      </main>
+
+      <AssemblyCopilotDrawer
+        open={copilotOpen}
+        context={{
+          serverLabel: session.serverLabel,
+          languageId: selectedLangId,
+          languageName: selectedLanguage?.name ?? selectedLangId,
+          compilerId: selectedCompilerId,
+          compilerName: selectedCompiler?.name ?? selectedCompilerId,
+          compilerSemver: selectedCompiler?.semver ?? null,
+          instructionSet: selectedCompiler?.instructionSet ?? null,
+          userArguments,
+          source,
+          compileResult,
+          focusedSourceLine: lockedSourceLine,
+        }}
+        onClose={() => setCopilotOpen(false)}
+      />
     </div>
   );
-}
+};

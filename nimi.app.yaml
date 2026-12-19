@@ -4,50 +4,51 @@ profile: standalone
 app_id: io.github.nimiplatform.compiler-explorer
 public_slug: compiler-explorer
 carriers:
-  - managed-web
-  - web
-routing_mode: spa
+  - native
 surface_tone: auto
 access_mode: guest-preview
 locales:
   en:
     display_name: Compiler Explorer
-    summary: Local-first Godbolt Source-to-Assembly workbench compiling C/C++/Rust functions to line-mapped x86-64, ARM64, and WAT across -O0/-O2/-O3 with rainbow mapping, micro-op tooltips, opt diffs, CFG SVG, and an AI Assembly Tutor.
+    summary: Real Compiler Explorer (Godbolt) Companion connecting directly to https://godbolt.org or your self-hosted Compiler Explorer server via official REST API (/api/*), with scoped proxying, live multi-compiler assembly inspection, Assembly Copilot, and compiler integration.
   zh:
-    display_name: Compiler Explorer 编译器探索者
-    summary: 本地优先的 Godbolt 源码与汇编工作台，支持 C/C++/Rust 函数实时编译为带彩虹行号映射的 x86-64、ARM64 与 WAT 汇编，内置 -O0/-O2/-O3 对比、微操作周期提示、SVG 控制流图与按需 AI 汇编导师。
+    display_name: Compiler Explorer 编译器探索者伴侣
+    summary: 原生桌面版 Compiler Explorer（Godbolt）真实伴侣客户端，通过官方 REST API（/api/*）直连 https://godbolt.org 或自建服务器，支持受控主进程代理、真实多编译器汇编检视、按需汇编与优化副驾驶及跨应用编译集成。
 app_access:
   - runtime.consume
   - integration.provide
 ai_slots:
-  - slot_id: asm_tutor
+  - slot_id: analyst
     capability_contract: text.generate
-    label: AI Assembly & Optimization Tutor
-    description: Explains emitted x86-64, ARM64, and WebAssembly instructions, diagnoses compiler optimization bottlenecks, and proposes faster rewrites with predicted instruction reductions on demand.
+    label: Assembly & Optimization Copilot
+    description: Grounded line-by-line assembly explanations, optimization reviews, and compiler flag suggestions strictly from live Compiler Explorer output.
     required: true
-remote_access:
-  mode: direct
 storage_policy:
-  kind: nimi-mediated-default
-build:
-  output_dir: dist/renderer
-  build_command: pnpm run build
-  test_command: pnpm run test:app
-  targets:
-    desktop-universal:
-      payload_path: dist/renderer
-      runtime_entry: payload/index.html
-      build_command: pnpm run build
-    web:
-      payload_path: dist-web
-      runtime_entry: payload/index.html
-      build_command: pnpm run build:web
+  kind: app-owned-os-storage
+  os_storage_disclosure:
+    - path_pattern: Electron userData within the Nimi host profile (compiler-explorer-companion/connection.json)
+      purpose: Stores your configured Compiler Explorer server URL, verified language summary, and optional private-instance Authorization header (encrypted with Electron safeStorage when available, or owner-only 0600 file fallback) used solely by the scoped main-process proxy
+      expected_size_band: Under 64 KiB
+    - path_pattern: Electron userData within the Nimi host profile (compiler-explorer-companion/proxy-allowlist.json)
+      purpose: Machine-local allowlist restricting the main-process Compiler Explorer proxy strictly to your configured HTTP/HTTPS Compiler Explorer server origin
+      expected_size_band: Under 64 KiB
 local_development:
   electron:
     renderer_origin: http://127.0.0.1:4493
-  web:
-    command: pnpm run dev:web
-    local_port: 4493
+    host_source_directory: src-electron
+build:
+  output_dir: dist/renderer
+  build_command: pnpm run build:electron:production
+  test_command: pnpm run test:app
+  targets:
+    windows-x86_64:
+      payload_path: dist-electron-package/compiler-explorer-nimi-shell-win32-x64
+      runtime_entry: payload/compiler-explorer-nimi-shell.exe
+      build_command: pnpm run build:electron:production
+    macos-aarch64:
+      payload_path: dist-electron-package/compiler-explorer-nimi-shell-darwin-arm64
+      runtime_entry: payload/compiler-explorer-nimi-shell.app/Contents/MacOS/compiler-explorer-nimi-shell
+      build_command: pnpm run build:electron:production
 safety_profile:
   intended_audience: general
   content_descriptors: []
@@ -58,15 +59,15 @@ safety_profile:
     subject_notice: not-applicable
     outputs:
       - modality: text
-        exposure: exportable
+        exposure: in-app-only
         publication_control: not-applicable
         in_product_notice: present
-        export_visible_marking: absent
+        export_visible_marking: not-applicable
         machine_readable_marking: absent
   data_practices:
-    publisher_direct_external_network: false
+    publisher_direct_external_network: true
     telemetry: []
-    third_party_account: none
+    third_party_account: optional
     user_content_sharing: none
     commercial_features: []
     sensitive_data_categories: []

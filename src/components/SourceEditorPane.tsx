@@ -1,332 +1,208 @@
-import { AlertCircle, BookmarkPlus, FileCode2 } from 'lucide-react';
-import { useMemo, useRef } from 'react';
-import type { CodeSnippet, CompileDiagnostic, SourceLanguage } from '@/core/types';
+import React, { useMemo, useRef } from 'react';
+import { Code2, RotateCcw, Wand2 } from 'lucide-react';
+import type { CeFormatter, CeLanguage } from '@/core/ce-types';
 
 interface SourceEditorPaneProps {
-  readonly snippet: CodeSnippet;
-  readonly allSnippets: readonly CodeSnippet[];
-  readonly sourceLineColor: Readonly<Record<number, number>>;
+  readonly language: CeLanguage | null;
+  readonly source: string;
+  readonly mappedSourceLines: ReadonlySet<number>;
   readonly activeSourceLine: number | null;
-  readonly diagnostics: readonly CompileDiagnostic[];
-  readonly onChangeCode: (code: string) => void;
-  readonly onChangeLanguage: (lang: SourceLanguage) => void;
-  readonly onSelectSnippet: (id: string) => void;
-  readonly onSaveAsCustom: () => void;
-  readonly onHoverLine: (line: number | null) => void;
-  readonly onClickLine: (line: number) => void;
+  readonly lockedSourceLine: number | null;
+  readonly formatters: readonly CeFormatter[];
+  readonly formatting: boolean;
+  readonly onChangeSource: (next: string) => void;
+  readonly onHoverSourceLine: (line: number | null) => void;
+  readonly onToggleLockSourceLine: (line: number) => void;
+  readonly onResetExample: () => void;
+  readonly onFormatSource: (formatter: CeFormatter) => void;
+  readonly onCompileShortcut: () => void;
 }
 
-const C_KEYWORDS = new Set([
-  'int', 'unsigned', 'signed', 'long', 'short', 'char', 'void', 'bool', 'auto',
-  'const', 'static', 'inline', 'constexpr', 'extern', 'uint32_t', 'int32_t',
-  'uint64_t', 'int64_t', 'size_t', 'for', 'while', 'if', 'else', 'return',
-  'break', 'continue', 'fn', 'pub', 'let', 'mut', 'i32', 'u32', 'i64', 'u64',
-  'usize', 'true', 'false',
-]);
-
-const TYPE_WORDS = new Set([
-  'int', 'unsigned', 'signed', 'long', 'short', 'char', 'void', 'bool', 'auto',
-  'uint32_t', 'int32_t', 'uint64_t', 'int64_t', 'size_t', 'i32', 'u32', 'i64', 'u64', 'usize',
-]);
-
-function renderHighlightedLine(lineText: string) {
-  // Split out single-line comment first
-  const commentIdx = lineText.indexOf('//');
-  const codePart = commentIdx >= 0 ? lineText.slice(0, commentIdx) : lineText;
-  const commentPart = commentIdx >= 0 ? lineText.slice(commentIdx) : '';
-
-  const tokens = codePart.split(/(\b[A-Za-z_][A-Za-z0-9_]*\b|\b0x[0-9a-fA-F]+\b|\b\d+\b)/g);
-
-  return (
-    <>
-      {tokens.map((tok, i) => {
-        if (!tok) return null;
-        if (TYPE_WORDS.has(tok)) {
-          return (
-            <span key={i} style={{ color: 'var(--ce-syn-type)', fontWeight: 600 }}>
-              {tok}
-            </span>
-          );
-        }
-        if (C_KEYWORDS.has(tok)) {
-          return (
-            <span key={i} style={{ color: 'var(--ce-syn-kw)', fontWeight: 600 }}>
-              {tok}
-            </span>
-          );
-        }
-        if (/^(?:0x[0-9a-fA-F]+|\d+)$/.test(tok)) {
-          return (
-            <span key={i} style={{ color: 'var(--ce-syn-num)' }}>
-              {tok}
-            </span>
-          );
-        }
-        return <span key={i}>{tok}</span>;
-      })}
-      {commentPart && (
-        <span style={{ color: 'var(--ce-syn-comment)', fontStyle: 'italic' }}>
-          {commentPart}
-        </span>
-      )}
-    </>
-  );
+export function getRainbowSlot(sourceLine: number): number {
+  return Math.abs(sourceLine - 1) % 8;
 }
 
-export function SourceEditorPane({
-  snippet,
-  allSnippets,
-  sourceLineColor,
+export const SourceEditorPane: React.FC<SourceEditorPaneProps> = ({
+  language,
+  source,
+  mappedSourceLines,
   activeSourceLine,
-  diagnostics,
-  onChangeCode,
-  onChangeLanguage,
-  onSelectSnippet,
-  onSaveAsCustom,
-  onHoverLine,
-  onClickLine,
-}: SourceEditorPaneProps) {
-  const backdropRef = useRef<HTMLDivElement>(null);
-  const gutterRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  lockedSourceLine,
+  formatters,
+  formatting,
+  onChangeSource,
+  onHoverSourceLine,
+  onToggleLockSourceLine,
+  onResetExample,
+  onFormatSource,
+  onCompileShortcut,
+}) => {
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
 
-  const lines = useMemo(() => snippet.code.split('\n'), [snippet.code]);
-  const diagByLine = useMemo(() => {
-    const map = new Map<number, CompileDiagnostic>();
-    for (const d of diagnostics) {
-      if (!map.has(d.line)) map.set(d.line, d);
+  const lineCount = useMemo(() => {
+    const split = source.split('\n');
+    return Math.max(split.length, 1);
+  }, [source]);
+
+  const matchingFormatter = useMemo(() => {
+    if (formatters.length === 0) return null;
+    const langId = (language?.id ?? '').toLowerCase();
+    if (langId === 'rust') {
+      return formatters.find((f) => f.name.toLowerCase().includes('rustfmt')) ?? null;
     }
-    return map;
-  }, [diagnostics]);
+    if (langId === 'go') {
+      return formatters.find((f) => f.name.toLowerCase().includes('gofmt')) ?? null;
+    }
+    if (langId === 'c++' || langId === 'c' || langId === 'cuda' || langId === 'objc++') {
+      return formatters.find((f) => f.name.toLowerCase().includes('clang')) ?? formatters[0] ?? null;
+    }
+    return formatters[0] ?? null;
+  }, [formatters, language]);
 
   const handleScroll = () => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    if (backdropRef.current) {
-      backdropRef.current.scrollTop = ta.scrollTop;
-      backdropRef.current.scrollLeft = ta.scrollLeft;
-    }
-    if (gutterRef.current) {
-      gutterRef.current.scrollTop = ta.scrollTop;
+    if (textareaRef.current && gutterRef.current) {
+      gutterRef.current.scrollTop = textareaRef.current.scrollTop;
     }
   };
 
-  const updateCursorLine = () => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    const before = ta.value.slice(0, ta.selectionStart ?? 0);
-    const lineNum = before.split('\n').length;
-    onClickLine(lineNum);
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Tab') {
-      e.preventDefault();
-      const ta = e.currentTarget;
-      const start = ta.selectionStart;
-      const end = ta.selectionEnd;
-      const next = `${ta.value.slice(0, start)}    ${ta.value.slice(end)}`;
-      onChangeCode(next);
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+      event.preventDefault();
+      onCompileShortcut();
+      return;
+    }
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      const el = event.currentTarget;
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      const next = `${source.slice(0, start)}    ${source.slice(end)}`;
+      onChangeSource(next);
       requestAnimationFrame(() => {
-        ta.selectionStart = start + 4;
-        ta.selectionEnd = start + 4;
+        el.selectionStart = start + 4;
+        el.selectionEnd = start + 4;
       });
     }
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLTextAreaElement>) => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    const rect = ta.getBoundingClientRect();
-    const y = e.clientY - rect.top + ta.scrollTop - 10;
-    const lineNum = Math.floor(y / 22) + 1;
-    if (lineNum >= 1 && lineNum <= lines.length) {
-      onHoverLine(lineNum);
-    } else {
-      onHoverLine(null);
-    }
+  const updateCursorLine = (el: HTMLTextAreaElement) => {
+    const caret = el.selectionStart ?? 0;
+    const lineNum = el.value.slice(0, caret).split('\n').length;
+    onHoverSourceLine(lineNum);
   };
 
   return (
     <section
       aria-label="Source Code Editor"
-      className="flex flex-col h-full min-h-0 min-w-0 border-r"
-      style={{
-        backgroundColor: 'var(--ce-surface)',
-        borderColor: 'var(--ce-border)',
-      }}
+      className="flex min-h-0 flex-1 flex-col border-r border-[var(--ce-border)] bg-[var(--ce-bg-elevated)]"
     >
-      {/* Pane Header */}
-      <div
-        className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-xs"
-        style={{
-          backgroundColor: 'var(--ce-surface-alt)',
-          borderColor: 'var(--ce-border)',
-        }}
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <FileCode2 className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ce-accent)' }} />
-          <select
-            aria-label="Select code snippet"
-            value={snippet.id}
-            onChange={(e) => onSelectSnippet(e.target.value)}
-            className="font-semibold text-xs px-1.5 py-0.5 rounded border max-w-[230px] truncate cursor-pointer"
-            style={{
-              backgroundColor: 'var(--ce-surface)',
-              borderColor: 'var(--ce-border-strong)',
-              color: 'var(--ce-ink)',
-            }}
-          >
-            {allSnippets.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.title}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Source language"
-            value={snippet.language}
-            onChange={(e) => onChangeLanguage(e.target.value as SourceLanguage)}
-            className="ce-mono text-[11px] px-1.5 py-0.5 rounded border uppercase cursor-pointer"
-            style={{
-              backgroundColor: 'var(--ce-surface)',
-              borderColor: 'var(--ce-border)',
-              color: 'var(--ce-ink-muted)',
-            }}
-          >
-            <option value="c">C</option>
-            <option value="cpp">C++</option>
-            <option value="rust">Rust</option>
-          </select>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--ce-border)] bg-[var(--ce-surface)] px-3 py-2">
+        <div className="flex items-center gap-2 text-xs font-semibold text-[var(--ce-text)]">
+          <Code2 className="h-3.5 w-3.5 text-[var(--ce-accent)]" />
+          <span>Source</span>
+          {language && (
+            <span className="rounded-md border border-[var(--ce-border)] bg-[var(--ce-surface-muted)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ce-text-muted)]">
+              {language.name}
+              {language.extensions[0] ? ` (${language.extensions[0]})` : ''}
+            </span>
+          )}
+          {lockedSourceLine !== null && (
+            <button
+              type="button"
+              onClick={() => onToggleLockSourceLine(lockedSourceLine)}
+              className="rounded-md border border-[var(--ce-accent-border)] bg-[var(--ce-accent-soft)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ce-accent)]"
+              title="Click to unlock source line highlight"
+            >
+              Pinned L{lockedSourceLine} ×
+            </button>
+          )}
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="ce-mono text-[11px]" style={{ color: 'var(--ce-ink-subtle)' }}>
-            {lines.length} lines
-          </span>
-          <button
-            type="button"
-            onClick={onSaveAsCustom}
-            title="Save a copy to Snippets Library"
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium cursor-pointer"
-            style={{
-              backgroundColor: 'var(--ce-surface)',
-              borderColor: 'var(--ce-border)',
-              color: 'var(--ce-ink)',
-            }}
-          >
-            <BookmarkPlus className="w-3 h-3" />
-            <span>Save Copy</span>
-          </button>
+        <div className="flex items-center gap-1.5">
+          {matchingFormatter && (
+            <button
+              type="button"
+              onClick={() => onFormatSource(matchingFormatter)}
+              disabled={formatting}
+              title={`Format code with ${matchingFormatter.name} via connected server`}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--ce-border)] bg-[var(--ce-surface-muted)] px-2 py-1 text-[11px] font-medium text-[var(--ce-text-muted)] hover:bg-[var(--ce-surface-hover)] hover:text-[var(--ce-text)] disabled:opacity-50"
+            >
+              <Wand2 className="h-3 w-3" />
+              {formatting ? 'Formatting...' : matchingFormatter.name}
+            </button>
+          )}
+          {language?.example && (
+            <button
+              type="button"
+              onClick={onResetExample}
+              title="Reset buffer to this server's language example"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--ce-border)] bg-[var(--ce-surface-muted)] px-2 py-1 text-[11px] font-medium text-[var(--ce-text-muted)] hover:bg-[var(--ce-surface-hover)] hover:text-[var(--ce-text)]"
+            >
+              <RotateCcw className="h-3 w-3" />
+              Server Example
+            </button>
+          )}
         </div>
       </div>
 
-      {/* Synchronized Editor Body */}
-      <div className="relative flex-1 min-h-0 flex overflow-hidden">
-        {/* Interactive Rainbow Line Number Gutter */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <div
           ref={gutterRef}
-          aria-hidden="true"
-          className="w-12 shrink-0 overflow-hidden select-none border-r py-[10px]"
-          style={{
-            backgroundColor: 'var(--ce-surface-alt)',
-            borderColor: 'var(--ce-border)',
-          }}
+          aria-hidden="false"
+          className="ce-mono w-12 shrink-0 select-none overflow-hidden border-r border-[var(--ce-border)] bg-[var(--ce-surface)] py-3 text-right text-xs leading-6 text-[var(--ce-text-muted)]"
         >
-          {lines.map((_, idx) => {
-            const lineNum = idx + 1;
-            const colorIdx = sourceLineColor[lineNum];
-            const isActive = activeSourceLine === lineNum;
-            const diag = diagByLine.get(lineNum);
+          {Array.from({ length: lineCount }, (_, index) => {
+            const lineNum = index + 1;
+            const isMapped = mappedSourceLines.has(lineNum);
+            const isFocused = activeSourceLine === lineNum;
+            const slot = getRainbowSlot(lineNum);
+            const bgColor = isFocused
+              ? `var(--ce-rainbow-strong-${slot})`
+              : isMapped
+                ? `var(--ce-rainbow-${slot})`
+                : 'transparent';
             return (
-              <div
+              <button
                 key={lineNum}
-                onMouseEnter={() => onHoverLine(lineNum)}
-                onMouseLeave={() => onHoverLine(null)}
-                onClick={() => onClickLine(lineNum)}
-                className={`ce-mono text-[12px] leading-[22px] h-[22px] px-2 flex items-center justify-end gap-1 cursor-pointer ${
-                  colorIdx !== undefined ? `ce-rb-${colorIdx}` : ''
-                } ${isActive ? 'ce-rb-active font-bold' : ''}`}
-                style={{
-                  color: diag
-                    ? 'var(--ce-danger)'
-                    : isActive
-                      ? 'var(--ce-ink)'
-                      : 'var(--ce-ink-subtle)',
-                }}
+                type="button"
+                onMouseEnter={() => onHoverSourceLine(lineNum)}
+                onMouseLeave={() => onHoverSourceLine(null)}
+                onClick={() => onToggleLockSourceLine(lineNum)}
+                style={{ backgroundColor: bgColor }}
+                className={`block h-6 w-full cursor-pointer border-0 px-2 text-right font-mono text-xs leading-6 transition-colors ${
+                  isFocused
+                    ? 'font-bold text-[var(--ce-text)]'
+                    : 'text-[var(--ce-text-muted)] hover:text-[var(--ce-text)]'
+                }`}
+                title={
+                  isMapped
+                    ? `Line ${lineNum} — click to pin linked assembly lines`
+                    : `Line ${lineNum}`
+                }
               >
-                {diag && <AlertCircle className="w-3 h-3 shrink-0" />}
-                <span>{lineNum}</span>
-              </div>
+                {lineNum}
+              </button>
             );
           })}
         </div>
 
-        {/* Overlayed Syntax/Rainbow Backdrop + Real Editable Textarea */}
-        <div className="relative flex-1 min-w-0 h-full overflow-hidden">
-          <div
-            ref={backdropRef}
-            aria-hidden="true"
-            className="absolute inset-0 overflow-hidden pointer-events-none py-[10px]"
-          >
-            {lines.map((lineText, idx) => {
-              const lineNum = idx + 1;
-              const colorIdx = sourceLineColor[lineNum];
-              const isActive = activeSourceLine === lineNum;
-              return (
-                <div
-                  key={lineNum}
-                  className={`ce-mono text-[13px] leading-[22px] h-[22px] px-3 whitespace-pre ${
-                    colorIdx !== undefined ? `ce-rb-${colorIdx}` : ''
-                  } ${isActive ? 'ce-rb-active' : ''}`}
-                >
-                  {lineText.length > 0 ? renderHighlightedLine(lineText) : ' '}
-                </div>
-              );
-            })}
-          </div>
-
-          <textarea
-            ref={textareaRef}
-            data-testid="ce-source-editor"
-            aria-label="Source code editor"
-            spellCheck={false}
-            autoCapitalize="off"
-            autoComplete="off"
-            autoCorrect="off"
-            value={snippet.code}
-            onChange={(e) => onChangeCode(e.target.value)}
-            onScroll={handleScroll}
-            onKeyDown={handleKeyDown}
-            onClick={updateCursorLine}
-            onKeyUp={updateCursorLine}
-            onMouseMove={handleMouseMove}
-            onMouseLeave={() => onHoverLine(null)}
-            className="ce-editor-textarea ce-mono absolute inset-0 w-full h-full text-[13px] leading-[22px] py-[10px] px-3 overflow-auto"
-          />
-        </div>
+        <textarea
+          ref={textareaRef}
+          aria-label="Source code"
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          value={source}
+          onChange={(e) => onChangeSource(e.target.value)}
+          onScroll={handleScroll}
+          onKeyDown={handleKeyDown}
+          onClick={(e) => updateCursorLine(e.currentTarget)}
+          onKeyUp={(e) => updateCursorLine(e.currentTarget)}
+          placeholder="Write or paste source code, then press Ctrl+Enter or click Compile..."
+          className="ce-mono h-full w-full flex-1 resize-none border-0 bg-transparent px-3 py-3 text-xs leading-6 text-[var(--ce-text)] placeholder:text-[var(--ce-text-muted)]/50 focus:outline-none"
+        />
       </div>
-
-      {/* Diagnostics Strip (only when diagnostics exist) */}
-      {diagnostics.length > 0 && (
-        <div
-          className="px-3 py-1.5 border-t text-xs space-y-1 max-h-28 overflow-y-auto"
-          style={{
-            backgroundColor: 'var(--ce-danger-soft)',
-            borderColor: 'var(--ce-danger)',
-            color: 'var(--ce-danger)',
-          }}
-        >
-          {diagnostics.map((d, i) => (
-            <div key={i} className="flex items-start gap-1.5 ce-mono text-[11px]">
-              <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              <span>
-                line {d.line}: {d.message}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
     </section>
   );
-}
+};

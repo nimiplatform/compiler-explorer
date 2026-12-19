@@ -1,13 +1,16 @@
-import { StrictMode } from 'react';
-import { createRoot } from 'react-dom/client';
+import React from 'react';
+import ReactDOM from 'react-dom/client';
+import { initNimiShellForNativeRenderer } from './nimi/shell-bootstrap';
 import { App } from './App';
 import './styles.css';
 
+initNimiShellForNativeRenderer();
+
 const rootEl = document.getElementById('root');
 if (rootEl) {
-  createRoot(rootEl).render(
-    <StrictMode>
+  ReactDOM.createRoot(rootEl).render(
+    <React.StrictMode>
       <App />
-    </StrictMode>,
+    </React.StrictMode>,
   );
 }

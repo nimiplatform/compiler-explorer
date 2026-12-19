@@ -1,41 +1,48 @@
-# Compiler Explorer — Source-to-Assembly Workbench
+# Compiler Explorer — Real Compiler Explorer (Godbolt) Companion
 
-Compiler Explorer is a local-first interactive Source-to-Assembly workbench inspired by Godbolt. Edit C, C++, or Rust-like functions directly in your browser and inspect real-time, line-mapped assembly across **x86-64 (Intel and AT&T)**, **ARM64 (AArch64)**, and **WebAssembly (WAT)** at **`-O0`**, **`-O2`**, and **`-O3`** optimization levels—with rainbow line highlighting, instruction latency and micro-op tooltips, side-by-side optimization diffs, an interactive SVG Control-Flow Graph, and an optional on-demand **AI Assembly & Optimization Tutor**.
+Compiler Explorer for Nimi Desktop is a **Real Compiler Explorer Companion** that connects directly to your configured Compiler Explorer server—such as the public **`https://godbolt.org`** instance or your own self-hosted Compiler Explorer LAN/HTTPS server—via the official Compiler Explorer REST API (`/api/*`). It does **not** bundle a local Linux compiler fleet and ships **zero fake or simulated compiler outputs**: every language, compiler version, assembly line, source-line mapping, and diagnostic comes live from the connected Compiler Explorer server.
 
 ## First Steps
 
-1. **Explore preloaded benchmarks right away** — Compiler Explorer opens with five classic compilation benchmarks (*Sum 1..N Closed-Form Optimization*, *Popcount Bitwise Loop*, *Binary Search Branchless*, *Matrix Dot Product*, and *Fibonacci Tail Recursion*). No account sign-in or external compiler backend is required.
-2. **Switch targets and optimization flags** — Change the target architecture (`x86-64 Intel`, `x86-64 AT&T`, `ARM64 AArch64`, or `WebAssembly WAT`) and optimization level (`-O0`, `-O2`, `-O3`) in the top bar to watch stack frames collapse into register code, loops fold into closed-form math or unrolled SIMD pipelines, and tail recursion compile into zero-stack jumps.
-3. **Trace source lines to machine instructions** — Hover or click any line in the Source pane or Assembly pane to highlight its matching lines in Godbolt's signature rainbow palette. Hover or click any instruction mnemonic (such as `lea`, `imul`, `cmovg`, `madd`, or `i32.mul`) to inspect its cycle latency, reciprocal throughput, micro-op count, and register effects.
-4. **Compare passes and inspect control flow** — Switch between **Workbench**, **Opt Diff** (`-O0` vs `-O2` / `-O3` instruction count, stack bytes, and branch density comparison), and **CFG Graph** (clickable basic-block SVG control-flow graph).
-5. **Save and export your snippets** — Save custom functions locally in your snippet library, export clean `.s` assembly listings, or export and re-import `.ce.json` snippet bundles at any time.
+1. **Connect to a Compiler Explorer Server** — On first launch, choose the one-click **`https://godbolt.org`** preset or enter your own self-hosted Compiler Explorer URL (for example, `http://192.168.1.50:10240` or `https://ce.internal.example.com`). If your private self-hosted instance sits behind an authenticating reverse proxy, optionally expand **Private Server Authentication** and provide a Bearer token or Basic credentials.
+2. **Verify Live Languages (`GET /api/languages`)** — Click **Test Connection** to verify live connectivity against `/api/languages`, then click **Connect & Save** to persist your server origin and open the workbench.
+3. **Select Language, Compiler & Flags** — Pick any language returned by your server (C++, C, Rust, Go, Zig, and more), search and select a real compiler version populated live from `GET /api/compilers/{languageId}`, and type compiler flags such as `-O2`, `-O3 -march=native`, or `--emit=asm`.
+4. **Compile & Inspect Real Assembly** — Click **Compile** (or press **`Ctrl+Enter`** / **`Cmd+Enter`**) to send your source code to `POST /api/compiler/{compilerId}/compile`. Hover or click any source line or assembly instruction to trace live source-line mappings, toggle official Compiler Explorer assembly filters (Intel syntax, demangling, directives, comment-only lines, unused labels), inspect real compiler `stderr` diagnostics and exit codes, or format code if your connected server exposes `/api/formats`.
+5. **Switch Server or Disconnect Anytime** — Click **Switch Server** or **Disconnect** in the toolbar to erase saved connection settings and immediately revoke the proxy origin allowlist.
 
-## Optional AI Assembly & Optimization Tutor (Nimi Runtime)
+## On-Demand Assembly & Optimization Copilot (`Alt+A`)
 
-Click **AI Tutor** in the toolbar whenever you want on-demand assembly explanations and optimization rewrites powered by your connected Nimi PC (`asm_tutor` text generation slot):
+Press **`Alt+A`** or click **Copilot** while connected to open the on-demand Nimi AI assistant powered by the required `analyst` (`text.generate`) model slot:
 
-- Enter a performance question or optimization focus (or click **Sample Focus** to test with a ready-made micro-architecture prompt) and click **Analyze & Suggest**.
-- Review the grounded breakdown of your emitted instructions, predicted instruction count reduction, and proposed rewrite, then click **Load Optimized Snippet into Editor** to save the optimized variant into your snippet library and compile it immediately.
+- **Explain Assembly** — Walks through emitted instructions line by line, linking real source lines from your connected Compiler Explorer response to registers, calling conventions, and control flow.
+- **Optimization Review** — Audits vectorization, inlining, register allocation, stack spills, and branch elimination strictly from the real source code, compiler ID, flags, and assembly returned by your server.
+- **Flag Tuning** — Recommends concrete compiler flags and micro-architectural checks tailored to your active compiler version and current output without inventing instructions or passes.
 
-If Nimi is not connected or the `asm_tutor` slot is not configured yet, requesting an analysis opens Nimi Center to guide setup while keeping your local source code, compiler settings, and saved snippets untouched.
+If Nimi Runtime is not connected or `analyst` is not configured yet, requesting an analysis guides you to Nimi Center while leaving your connected Compiler Explorer session, source buffer, and live compilation workflow unaffected.
 
-## Cross-App Snippets Integration
+## Cross-App Compiler Integration
 
-When connected to Nimi Runtime, Compiler Explorer passively registers a local integration (`io.github.nimiplatform.compiler_explorer.snippets.v1`) exposing two read operations for approved Nimi Apps: `snippets.list` (list saved benchmark and custom snippets) and `snippets.compile` (compile a saved snippet or custom source string for a requested target ISA and optimization level).
+When connected to Nimi Runtime, Compiler Explorer Companion registers `io.github.nimiplatform.compiler-explorer.compiler.v1` backed live by your connected Compiler Explorer server:
 
-## Data & Privacy
+- `compiler.list_compilers` (`read`) — Lists live compilers from your connected Compiler Explorer server (`GET /api/compilers` or `GET /api/compilers/{languageId}`) with optional `languageId`, `search`, and `limit` filters.
+- `compiler.compile_snippet` (`read`) — Compiles a real source snippet against a specified `compilerId` on your connected Compiler Explorer server (`POST /api/compiler/{compilerId}/compile`) with optional `userArguments`, `languageId`, and filter flags, returning real structured `asm[]`, `stdout`, `stderr`, and exit `code`.
 
-- All source snippets, custom libraries, and compiler/theme preferences are stored locally in your browser's `localStorage` on this device.
-- Compilation, disassembly annotation, optimization diffing, and CFG layout run 100% deterministically in your browser with zero external compiler requests, zero telemetry, and no third-party accounts.
-- Only the source code, emitted assembly, and focus prompt you explicitly submit in **AI Assembly Tutor** are sent to your configured Nimi Runtime model slot.
+All operations fail closed when no Compiler Explorer server is connected or when inputs are invalid.
+
+## Data Handling, Network & Storage
+
+- **Direct Server Traffic via Scoped Main-Process Proxy** — All Compiler Explorer API requests flow through an Electron main-process proxy restricted strictly to your single configured Compiler Explorer server origin. Optional private-instance `Authorization` headers are injected in the main process and never re-exposed to renderer storage. Unconfigured origins, cloud metadata or link-local hosts, and cross-origin redirects carrying request bodies (`307`/`308` POST) fail closed (`403`, zero bytes forwarded), and credential headers (`Authorization`, `Cookie`) are stripped on any bodyless cross-origin redirect.
+- **Local App Storage** — Connection settings and the proxy origin allowlist are stored under your Nimi Host Electron `userData` directory in `compiler-explorer-companion/connection.json` (with optional credentials encrypted via Electron `safeStorage` when available, or owner-only `0600` file fallback) and `compiler-explorer-companion/proxy-allowlist.json` (`0600`).
+- **Source Code Transmission & Zero Telemetry** — When you click **Compile** (or invoke `compiler.compile_snippet`), your source code and flags are sent directly to the Compiler Explorer server you configured (`https://godbolt.org` or your own self-hosted server). Compiler Explorer Companion collects zero telemetry. Only explicit, user-triggered **Assembly & Optimization Copilot** prompts send grounded source, flags, diagnostics, and assembly to your configured Nimi Runtime `analyst` model.
 
 ## Limitations
 
-- This standalone local-first edition runs an in-browser deterministic TypeScript mini-compiler supporting a practical subset of C/C++/Rust-like scalar and array functions (integers, loops, conditionals, bitwise/shift operators, recursion, and calls) rather than invoking remote GCC, Clang, or MSVC server farms; full C++ templates, standard library headers, arbitrary macros, and runtime binary execution are not included.
-- Instruction latency, throughput, and micro-op figures are representative reference estimates for modern out-of-order cores rather than cycle-exact hardware counter measurements.
+- This app is a native desktop companion client and **does not bundle GCC, Clang, rustc, Go, or a local Compiler Explorer server**; compilation requires network reachability to `https://godbolt.org` or your own self-hosted Compiler Explorer instance.
+- Code execution sandboxes, binary disassembly dumps, and compiler-specific tools depend on what your configured Compiler Explorer server enables.
+- Always verify AI-generated assembly explanations and flag recommendations against compiler documentation and real benchmarks.
 
 ## Help & Upstream Project
 
-- Compiler Explorer Nimi adaptation & issue tracker: https://github.com/nimiplatform/compiler-explorer/issues
+- Compiler Explorer Nimi Companion issues: https://github.com/nimiplatform/compiler-explorer/issues
 - Upstream Compiler Explorer project (BSD-2-Clause License): https://github.com/compiler-explorer/compiler-explorer
-- Upstream Compiler Explorer website: https://godbolt.org/
+- Public Compiler Explorer instance & REST API: https://godbolt.org/
