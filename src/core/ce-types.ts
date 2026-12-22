@@ -1,10 +1,12 @@
 export type CeAuthMode = 'none' | 'bearer' | 'basic';
 
 export interface ConnectedCeSession {
+  readonly connectionId: string;
   readonly serverUrl: string;
   readonly serverOrigin: string;
   readonly serverLabel: string;
   readonly authMode: CeAuthMode;
+  readonly credentialsSessionOnly?: boolean;
   readonly languageCount: number;
   readonly connectedAt: string;
   readonly proxyBaseUrl: string;

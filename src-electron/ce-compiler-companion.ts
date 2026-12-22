@@ -1,6 +1,7 @@
 import type { NimiElectronAppBusinessServices } from '@nimiplatform/kit/shell/electron/main';
 import type { NimiIntegrationProviderCall } from '@nimiplatform/sdk/app';
 import {
+  CE_PROXY_CONNECTION_ID_HEADER,
   encodeCeProxyBaseUrl,
   handleCeProxyRequest,
   INTERNAL_CE_COMPANION_ORIGIN,
@@ -344,6 +345,9 @@ export class CeCompilerCompanion {
       accept: 'application/json',
       origin: INTERNAL_CE_COMPANION_ORIGIN,
     };
+    if (options.method !== 'GET') {
+      headers[CE_PROXY_CONNECTION_ID_HEADER] = profile.connectionId;
+    }
     let serializedBody: string | undefined;
     if (options.body !== undefined) {
       headers['content-type'] = 'application/json';
@@ -360,7 +364,9 @@ export class CeCompilerCompanion {
     const resp = await handleCeProxyRequest(req, {
       allowlist: this.allowlist,
       fetchImpl: this.fetchImpl,
-      getActiveAuthHeaders: (origin) => this.connectionStore.getAuthHeadersForOrigin(origin),
+      getActiveAuthHeaders: (origin, expectedConnectionId) =>
+        this.connectionStore.getAuthHeadersForOrigin(origin, expectedConnectionId),
+      getActiveConnectionId: () => this.connectionStore.get()?.connectionId ?? null,
       rendererOrigin: INTERNAL_CE_COMPANION_ORIGIN,
       signal: options.signal,
       timeoutMs: 25_000,
@@ -528,7 +534,12 @@ export class CeCompilerCompanion {
           signal,
         });
 
-        if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        if (
+          !data
+          || typeof data !== 'object'
+          || Array.isArray(data)
+          || (typeof data.code !== 'number' && !Array.isArray(data.asm))
+        ) {
           throw new Error('CE_UPSTREAM_INVALID_RESPONSE');
         }
 

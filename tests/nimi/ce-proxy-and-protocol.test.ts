@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,8 +11,10 @@ import {
   formatSource,
 } from '../../src/core/ce-api';
 import {
+  CE_PROXY_CONNECTION_ID_HEADER,
   CeConnectionStore,
   CeServerOriginAllowlist,
+  createCeConnectionCoordinator,
   encodeCeProxyBaseUrl,
   handleCeProxyRequest,
   normalizeCeServerUrl,
@@ -142,7 +144,9 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
       const req = new Request(input, init);
       return handleCeProxyRequest(req, {
         allowlist: reloadedAllowlist,
-        getActiveAuthHeaders: (origin) => reloadedStore.getAuthHeadersForOrigin(origin),
+        getActiveAuthHeaders: (origin, expectedConnectionId) =>
+          reloadedStore.getAuthHeadersForOrigin(origin, expectedConnectionId),
+        getActiveConnectionId: () => reloadedStore.get()?.connectionId ?? null,
         rendererOrigin: RENDERER_ORIGIN,
       });
     };
@@ -193,6 +197,34 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
     );
     expect(o0Result.code).toBe(0);
     expect(o0Result.asm.map((a) => a.text)).toContain('        pushq   %rbp');
+    expect(
+      o0Result.asm
+        .filter((line) => line.source !== null && line.source.mainsource !== false && line.source.line !== null)
+        .map((line) => line.source?.line),
+    ).toEqual([1, 1, 2, 2, 3, 3]);
+
+    // 6b. Switching compiler selection (clang1910 & Rust r1820) forwards exact compilerId, flags, and preserves source-line mapping
+    const rustResult = await compileSource(
+      session,
+      {
+        compilerId: 'r1820',
+        languageId: 'rust',
+        source: 'pub fn square(num: i32) -> i32 {\n    num * num\n}\n',
+        userArguments: '-C opt-level=2',
+        filters: { intel: true },
+      },
+      proxyFetch,
+    );
+    expect(rustResult.code).toBe(0);
+    expect(rustResult.asm.map((a) => a.source?.line ?? null)).toEqual([null, 2, 2, 3]);
+    expect(ceServer.recordedCompileCalls.at(-1)?.compilerId).toBe('r1820');
+    expect(
+      (
+        ceServer.recordedCompileCalls.at(-1)?.body.options as
+          | { userArguments?: string }
+          | undefined
+      )?.userArguments,
+    ).toBe('-C opt-level=2');
 
     // 7. Real compiler syntax error returns non-zero code + structured stderr diagnostics
     const errResult = await compileSource(
@@ -373,8 +405,9 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
     expect(unconfRedirRes.status).toBe(403);
   });
 
-  it('fails closed (403, 0 bytes forwarded) on cross-origin 307/308 POST redirects carrying a body and strips Authorization/Cookie on bodyless cross-origin redirects', async () => {
+  it('unconditionally rejects 307/308 redirects (same-origin and cross-origin, GET and POST), blocks cross-origin body redirects, and strips credentials on bodyless cross-origin redirects', async () => {
     let targetHitCount = 0;
+    let sameOriginTargetHits = 0;
     let lastTargetMethod: string | undefined;
     let lastTargetBody = '';
     let seenHeaders: Record<string, string | undefined> = {};
@@ -400,6 +433,22 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
     const targetOrigin = `http://127.0.0.1:${targetPort}`;
 
     const sourceServer = http.createServer((req, res) => {
+      if (req.url === '/same-origin-target') {
+        sameOriginTargetHits += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (req.url === '/redirect-307-same') {
+        res.writeHead(307, { Location: '/same-origin-target' });
+        res.end();
+        return;
+      }
+      if (req.url === '/redirect-308-same') {
+        res.writeHead(308, { Location: '/same-origin-target' });
+        res.end();
+        return;
+      }
       if (req.url === '/redirect-307') {
         res.writeHead(307, { Location: `${targetOrigin}/api/compiler/g142/compile` });
         res.end();
@@ -407,6 +456,11 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
       }
       if (req.url === '/redirect-308') {
         res.writeHead(308, { Location: `${targetOrigin}/api/compiler/g142/compile` });
+        res.end();
+        return;
+      }
+      if (req.url === '/redirect-302-put') {
+        res.writeHead(302, { Location: `${targetOrigin}/api/compiler/g142/compile` });
         res.end();
         return;
       }
@@ -430,6 +484,36 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
 
     const allowlist = new CeServerOriginAllowlist(null, [sourceOrigin, targetOrigin]);
     const proxyBase = encodeCeProxyBaseUrl(sourceOrigin, RENDERER_ORIGIN);
+    const activeConnId = 'conn-redirect-test-1';
+    const baseOpts = {
+      allowlist,
+      getActiveConnectionId: () => activeConnId,
+      rendererOrigin: RENDERER_ORIGIN,
+    };
+
+    // 0. Same-origin 307 GET & 308 POST are ALSO unconditionally rejected (403, 0 hits on target)
+    const res307Same = await handleCeProxyRequest(
+      new Request(`${proxyBase}/redirect-307-same`, { method: 'GET' }),
+      baseOpts,
+    );
+    expect(res307Same.status).toBe(403);
+    expect(((await res307Same.json()) as { error: string }).error).toMatch(/307\/308/i);
+    expect(sameOriginTargetHits).toBe(0);
+
+    const res308Same = await handleCeProxyRequest(
+      new Request(`${proxyBase}/redirect-308-same`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: activeConnId,
+        },
+        body: JSON.stringify({ source: 'int same_origin() { return 1; }' }),
+      }),
+      baseOpts,
+    );
+    expect(res308Same.status).toBe(403);
+    expect(sameOriginTargetHits).toBe(0);
 
     // 1. Cross-origin 307 POST with compile source body -> 403, 0 hits / 0 bytes forwarded
     const res307 = await handleCeProxyRequest(
@@ -440,14 +524,15 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
           'content-type': 'application/json',
           cookie: 'ce_session=secret',
           origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: activeConnId,
         },
         body: JSON.stringify({ source: 'int proprietary_algo() { return 42; }' }),
       }),
-      { allowlist, rendererOrigin: RENDERER_ORIGIN },
+      baseOpts,
     );
     expect(res307.status).toBe(403);
     expect(((await res307.json()) as { error: string }).error).toBe(
-      'Upstream cross-origin redirect with request body is forbidden.',
+      'Upstream 307/308 redirect is forbidden.',
     );
     expect(targetHitCount).toBe(0);
 
@@ -459,12 +544,32 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
           authorization: 'Bearer ce_secret_token',
           'content-type': 'application/json',
           origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: activeConnId,
         },
         body: JSON.stringify({ source: 'int proprietary_algo() { return 42; }' }),
       }),
-      { allowlist, rendererOrigin: RENDERER_ORIGIN },
+      baseOpts,
     );
     expect(res308.status).toBe(403);
+    expect(targetHitCount).toBe(0);
+
+    // 2b. Cross-origin 302 PUT with request body -> 403, 0 hits / 0 bytes forwarded
+    const res302Put = await handleCeProxyRequest(
+      new Request(`${proxyBase}/redirect-302-put`, {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: activeConnId,
+        },
+        body: JSON.stringify({ source: 'int secret_put() { return 7; }' }),
+      }),
+      baseOpts,
+    );
+    expect(res302Put.status).toBe(403);
+    expect(((await res302Put.json()) as { error: string }).error).toBe(
+      'Upstream cross-origin redirect with request body is forbidden.',
+    );
     expect(targetHitCount).toBe(0);
 
     // 3. Bodyless cross-origin 302 GET -> strips explicit Authorization & Cookie
@@ -476,7 +581,7 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
           cookie: 'ce_session=secret',
         },
       }),
-      { allowlist, rendererOrigin: RENDERER_ORIGIN },
+      baseOpts,
     );
     expect(res302.status).toBe(200);
     expect(targetHitCount).toBe(1);
@@ -488,10 +593,9 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
     const res302Injected = await handleCeProxyRequest(
       new Request(`${proxyBase}/redirect-302-get`, { method: 'GET' }),
       {
-        allowlist,
+        ...baseOpts,
         getActiveAuthHeaders: (origin) =>
           origin === sourceOrigin ? { authorization: 'Bearer ce_auto_injected' } : null,
-        rendererOrigin: RENDERER_ORIGIN,
       },
     );
     expect(res302Injected.status).toBe(200);
@@ -507,10 +611,11 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
           'content-type': 'application/json',
           cookie: 'ce_session=secret',
           origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: activeConnId,
         },
         body: JSON.stringify({ source: 'do not forward this body' }),
       }),
-      { allowlist, rendererOrigin: RENDERER_ORIGIN },
+      baseOpts,
     );
     expect(res303.status).toBe(200);
     expect(targetHitCount).toBe(3);
@@ -518,5 +623,684 @@ describe('Compiler Explorer scoped main-process proxy & official /api/* wire pro
     expect(lastTargetBody).toBe('');
     expect(seenHeaders.authorization).toBeUndefined();
     expect(seenHeaders.cookie).toBeUndefined();
+  });
+
+  it('rejects bodyless cross-origin 307/308 redirects, strips x-api-key/x-auth-token headers and credential query params on cross-origin redirects, rejects embedded-credential redirects, and strips WWW-Authenticate', async () => {
+    let targetHitCount = 0;
+    let lastTargetUrl = '';
+    let lastTargetHeaders: http.IncomingHttpHeaders = {};
+
+    const targetServer = http.createServer((req, res) => {
+      targetHitCount += 1;
+      lastTargetUrl = req.url ?? '';
+      lastTargetHeaders = req.headers;
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'WWW-Authenticate': 'Basic realm="Private CE"',
+      });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => targetServer.close(() => resolve())));
+    const targetOrigin = `http://127.0.0.1:${(targetServer.address() as { port: number }).port}`;
+
+    const sourceServer = http.createServer((req, res) => {
+      if (req.url === '/redirect-307-get') {
+        res.writeHead(307, { Location: `${targetOrigin}/api/languages` });
+        res.end();
+        return;
+      }
+      if (req.url === '/redirect-308-get') {
+        res.writeHead(308, { Location: `${targetOrigin}/api/languages` });
+        res.end();
+        return;
+      }
+      if (req.url === '/redirect-302-creds') {
+        res.writeHead(302, {
+          Location: `${targetOrigin}/api/compilers?lang=cpp&token=secret1&api_key=secret2&access_token=secret3&secret=secret4&password=secret5&session_id=secret6&fields=id,name`,
+        });
+        res.end();
+        return;
+      }
+      if (req.url === '/redirect-userinfo') {
+        const targetHost = new URL(targetOrigin).host;
+        res.writeHead(302, { Location: `http://admin:hunter2@${targetHost}/api/languages` });
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolve) => sourceServer.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => sourceServer.close(() => resolve())));
+    const sourceOrigin = `http://127.0.0.1:${(sourceServer.address() as { port: number }).port}`;
+
+    const allowlist = new CeServerOriginAllowlist(null, [sourceOrigin, targetOrigin]);
+    const proxyBase = encodeCeProxyBaseUrl(sourceOrigin, RENDERER_ORIGIN);
+
+    // Bodyless GET 307 cross-origin redirect -> 403, 0 hits on target
+    const res307Get = await handleCeProxyRequest(
+      new Request(`${proxyBase}/redirect-307-get`, { method: 'GET' }),
+      { allowlist, rendererOrigin: RENDERER_ORIGIN },
+    );
+    expect(res307Get.status).toBe(403);
+    expect(targetHitCount).toBe(0);
+
+    // Bodyless GET 308 cross-origin redirect -> 403, 0 hits on target
+    const res308Get = await handleCeProxyRequest(
+      new Request(`${proxyBase}/redirect-308-get`, { method: 'GET' }),
+      { allowlist, rendererOrigin: RENDERER_ORIGIN },
+    );
+    expect(res308Get.status).toBe(403);
+    expect(targetHitCount).toBe(0);
+
+    // Embedded credentials in Location -> 403, 0 hits on target
+    const resUserinfo = await handleCeProxyRequest(
+      new Request(`${proxyBase}/redirect-userinfo`, { method: 'GET' }),
+      { allowlist, rendererOrigin: RENDERER_ORIGIN },
+    );
+    expect(resUserinfo.status).toBe(403);
+    expect(targetHitCount).toBe(0);
+
+    // Cross-origin 302 strips auth headers (Authorization, Cookie, x-api-key, x-auth-token) + credential query params
+    const res302Creds = await handleCeProxyRequest(
+      new Request(`${proxyBase}/redirect-302-creds`, {
+        method: 'GET',
+        headers: {
+          authorization: 'Bearer top-secret',
+          cookie: 'ce_sid=top-secret',
+          'x-api-key': 'ce-api-key-secret',
+          'x-auth-token': 'ce-auth-token-secret',
+        },
+      }),
+      { allowlist, rendererOrigin: RENDERER_ORIGIN },
+    );
+    expect(res302Creds.status).toBe(200);
+    expect(res302Creds.headers.get('www-authenticate')).toBeNull();
+    expect(targetHitCount).toBe(1);
+    expect(lastTargetHeaders.authorization).toBeUndefined();
+    expect(lastTargetHeaders.cookie).toBeUndefined();
+    expect(lastTargetHeaders['x-api-key']).toBeUndefined();
+    expect(lastTargetHeaders['x-auth-token']).toBeUndefined();
+    expect(lastTargetUrl).toBe('/api/compilers?lang=cpp&fields=id%2Cname');
+  });
+
+  it('fails closed to session-only memory when safeStorage is unavailable, purges legacy plaintext secrets on load, serializes concurrent same-ms atomic writes, and clears prior origin on server switch', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'ce-hardening-test-'));
+    cleanups.push(() => rm(tempDir, { force: true, recursive: true }));
+
+    const storageDir = path.join(tempDir, 'compiler-explorer-companion');
+    const allowlistPath = path.join(storageDir, 'proxy-allowlist.json');
+    const connectionPath = path.join(storageDir, 'connection.json');
+
+    const unavailableCipher: CeSecretCipher = {
+      isAvailable: () => false,
+      encrypt: () => {
+        throw new Error('safeStorage unavailable');
+      },
+      decrypt: () => {
+        throw new Error('safeStorage unavailable');
+      },
+    };
+
+    const availableCipher: CeSecretCipher = {
+      isAvailable: () => true,
+      encrypt: (plain) => Buffer.from(`enc:${plain}`, 'utf8').toString('base64'),
+      decrypt: (cipher) => {
+        const decoded = Buffer.from(cipher, 'base64').toString('utf8');
+        if (!decoded.startsWith('enc:')) throw new Error('corrupt cipher');
+        return decoded.slice(4);
+      },
+    };
+
+    // 1. safeStorage unavailable -> session-only memory, ZERO plaintext written to disk
+    const allowlist = new CeServerOriginAllowlist(allowlistPath);
+    const storeNoEnc = new CeConnectionStore(connectionPath, allowlist, unavailableCipher);
+    const saved = await storeNoEnc.save({
+      serverUrl: 'http://127.0.0.1:10240',
+      serverLabel: '127.0.0.1:10240',
+      authHeader: 'Bearer session-only-secret-42',
+      languageCount: 4,
+    });
+    expect(saved.credentialsSessionOnly).toBe(true);
+    expect(storeNoEnc.getPublicProfile()?.credentialsSessionOnly).toBe(true);
+    expect(storeNoEnc.getAuthHeadersForOrigin('http://127.0.0.1:10240')).toEqual({
+      authorization: 'Bearer session-only-secret-42',
+    });
+    expect(storeNoEnc.getAuthHeadersForOrigin('http://127.0.0.1:10241')).toBeNull();
+
+    const rawOnDisk = await readFile(connectionPath, 'utf8');
+    expect(rawOnDisk).not.toContain('session-only-secret-42');
+    expect(rawOnDisk).not.toContain('authHeader');
+    expect(rawOnDisk).not.toContain('authHeaderEncrypted');
+
+    // Restarting store without safeStorage loads server URL only, zero leaked credential
+    const restarted = new CeConnectionStore(
+      connectionPath,
+      new CeServerOriginAllowlist(allowlistPath),
+      unavailableCipher,
+    );
+    await restarted.load();
+    expect(restarted.get()?.serverUrl).toBe('http://127.0.0.1:10240');
+    expect(restarted.get()?.authMode).toBe('none');
+    expect(restarted.get()?.authHeader).toBeNull();
+
+    // 2. Legacy plaintext authHeader on disk is purged immediately on load (never trusted)
+    await writeFile(
+      connectionPath,
+      JSON.stringify(
+        {
+          serverUrl: 'http://127.0.0.1:10240',
+          serverLabel: '127.0.0.1:10240',
+          authHeader: 'Bearer legacy-plaintext-secret-999',
+          languageCount: 4,
+          connectedAt: '2026-12-19T00:00:00Z',
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    const purgeStore = new CeConnectionStore(
+      connectionPath,
+      new CeServerOriginAllowlist(allowlistPath),
+      availableCipher,
+    );
+    const loadedPurged = await purgeStore.load();
+    expect(loadedPurged?.authMode).toBe('none');
+    expect(loadedPurged?.authHeader).toBeNull();
+    const afterPurgeDisk = await readFile(connectionPath, 'utf8');
+    expect(afterPurgeDisk).not.toContain('legacy-plaintext-secret-999');
+    expect(afterPurgeDisk).not.toContain('authHeader');
+
+    // 2b. Legacy plaintext alongside authHeaderEncrypted -> keeps encrypted secret and purges plaintext field
+    await writeFile(
+      connectionPath,
+      JSON.stringify(
+        {
+          serverUrl: 'http://127.0.0.1:10240',
+          serverLabel: '127.0.0.1:10240',
+          authHeader: 'Bearer stale-plaintext-secret',
+          authHeaderEncrypted: availableCipher.encrypt('Bearer encrypted-valid-secret'),
+          languageCount: 4,
+          connectedAt: '2026-12-19T00:00:00Z',
+        },
+        null,
+        2,
+      ),
+      'utf8',
+    );
+    const mixedStore = new CeConnectionStore(
+      connectionPath,
+      new CeServerOriginAllowlist(allowlistPath),
+      availableCipher,
+    );
+    const loadedMixed = await mixedStore.load();
+    expect(loadedMixed?.authMode).toBe('bearer');
+    expect(loadedMixed?.authHeader).toBe('Bearer encrypted-valid-secret');
+    const afterMixedDisk = await readFile(connectionPath, 'utf8');
+    expect(afterMixedDisk).not.toContain('stale-plaintext-secret');
+    expect(afterMixedDisk).toContain('authHeaderEncrypted');
+
+    // 2c. Encrypted connection on disk when safeStorage becomes unavailable -> fails closed + clears allowlist
+    const lockedAllowlist = new CeServerOriginAllowlist(allowlistPath, ['http://127.0.0.1:10240']);
+    const lockedStore = new CeConnectionStore(connectionPath, lockedAllowlist, unavailableCipher);
+    expect(await lockedStore.load()).toBeNull();
+    expect(lockedAllowlist.list()).toEqual([]);
+
+    // 3. Concurrent same-ms atomic writes never collide or leave temp files behind
+    const concurrentAllowlist = new CeServerOriginAllowlist(allowlistPath);
+    const concurrentStore = new CeConnectionStore(
+      connectionPath,
+      concurrentAllowlist,
+      availableCipher,
+    );
+    await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        concurrentStore.save({
+          serverUrl: `http://127.0.0.1:${11000 + idx}`,
+          serverLabel: `server-${idx}`,
+          authHeader: `Bearer token-${idx}`,
+          languageCount: idx + 1,
+        }),
+      ),
+    );
+    const finalDisk = JSON.parse(await readFile(connectionPath, 'utf8')) as {
+      serverUrl: string;
+      serverLabel: string;
+      authHeaderEncrypted?: string;
+    };
+    expect(finalDisk.serverUrl).toBe('http://127.0.0.1:11011');
+    expect(finalDisk.serverLabel).toBe('server-11');
+    expect(typeof finalDisk.authHeaderEncrypted).toBe('string');
+    // Previous origins revoked, only latest server origin bound in allowlist + auth
+    expect(concurrentAllowlist.list()).toEqual(['http://127.0.0.1:11011']);
+    expect(concurrentStore.getAuthHeadersForOrigin('http://127.0.0.1:11000')).toBeNull();
+    expect(concurrentStore.getAuthHeadersForOrigin('http://127.0.0.1:11011')).toEqual({
+      authorization: 'Bearer token-11',
+    });
+    const dirEntries = await readdir(storageDir);
+    expect(dirEntries.filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('surfaces truthful errors with zero fabricated assembly when the compiler server fails, returns malformed payloads, or is unreachable', async () => {
+    const failingServer = http.createServer((req, res) => {
+      if (req.url === '/api/compiler/g142/compile') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Compiler sandbox crashed (exit 139)' }));
+        return;
+      }
+      if (req.url === '/api/compiler/clang1910/compile') {
+        res.writeHead(502, { 'Content-Type': 'text/html' });
+        res.end('<html><body>502 Bad Gateway</body></html>');
+        return;
+      }
+      if (req.url === '/api/compiler/r1820/compile') {
+        // Malformed 200 payload missing both numeric `code` and `asm[]`
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'upstream-maintenance' }));
+        return;
+      }
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Service Unavailable' }));
+    });
+    await new Promise<void>((resolve) => failingServer.listen(0, '127.0.0.1', () => resolve()));
+    const failingOrigin = `http://127.0.0.1:${(failingServer.address() as { port: number }).port}`;
+    let closed = false;
+    const closeFailingServer = async () => {
+      if (!closed) {
+        closed = true;
+        await new Promise<void>((resolve) => failingServer.close(() => resolve()));
+      }
+    };
+    cleanups.push(closeFailingServer);
+
+    const allowlist = new CeServerOriginAllowlist(null, [failingOrigin]);
+    const proxyBaseUrl = encodeCeProxyBaseUrl(failingOrigin, RENDERER_ORIGIN);
+    const activeConnId = 'conn-failing-test-1';
+    const proxyFetch: typeof fetch = (input, init) =>
+      handleCeProxyRequest(new Request(input, init), {
+        allowlist,
+        getActiveConnectionId: () => activeConnId,
+        rendererOrigin: RENDERER_ORIGIN,
+      });
+
+    // HTTP 500 -> truthful error, never fabricated assembly
+    await expect(
+      compileSource(
+        { proxyBaseUrl, connectionId: activeConnId },
+        { compilerId: 'g142', source: 'int f() { return 1; }', userArguments: '-O2' },
+        proxyFetch,
+      ),
+    ).rejects.toThrow(/HTTP 500.*Compiler sandbox crashed/i);
+
+    // HTTP 502 HTML -> truthful error
+    await expect(
+      compileSource(
+        { proxyBaseUrl, connectionId: activeConnId },
+        { compilerId: 'clang1910', source: 'int f() { return 1; }', userArguments: '-O2' },
+        proxyFetch,
+      ),
+    ).rejects.toThrow(/HTTP 502/i);
+
+    // Malformed 200 JSON missing code/asm -> truthful invalid response error
+    await expect(
+      compileSource(
+        { proxyBaseUrl, connectionId: activeConnId },
+        { compilerId: 'r1820', source: 'pub fn f() -> i32 { 1 }', userArguments: '' },
+        proxyFetch,
+      ),
+    ).rejects.toThrow(/invalid compile response/i);
+
+    // Unreachable / stopped server -> proxy returns 502 and compileSource throws truthful error
+    await closeFailingServer();
+    await expect(
+      compileSource(
+        { proxyBaseUrl, connectionId: activeConnId },
+        { compilerId: 'g142', source: 'int f() { return 1; }', userArguments: '-O2' },
+        proxyFetch,
+      ),
+    ).rejects.toThrow(/HTTP 502|Unable to reach Compiler Explorer server/i);
+  });
+
+  it('enforces mutating request connection-id guard (fail-closed 403/409, zero upstream bytes, never leaks internal header)', async () => {
+    let upstreamHits = 0;
+    let lastHeaders: http.IncomingHttpHeaders = {};
+    const server = http.createServer((req, res) => {
+      upstreamHits += 1;
+      lastHeaders = req.headers;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ code: 0, asm: [], stdout: [], stderr: [] }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const allowlist = new CeServerOriginAllowlist(null);
+    const store = new CeConnectionStore(null, allowlist);
+    const conn1 = await store.save({
+      serverUrl: origin,
+      serverLabel: 'ce-1',
+      authHeader: 'Bearer token-conn-1',
+      languageCount: 1,
+    });
+    const proxyBase = encodeCeProxyBaseUrl(origin, RENDERER_ORIGIN);
+
+    // 1. Missing x-ce-connection-id header -> 403, 0 upstream hits
+    const missingHeaderRes = await handleCeProxyRequest(
+      new Request(`${proxyBase}/api/compiler/g142/compile`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: RENDERER_ORIGIN },
+        body: JSON.stringify({ source: 'int a;' }),
+      }),
+      {
+        allowlist,
+        getActiveAuthHeaders: (o, cid) => store.getAuthHeadersForOrigin(o, cid),
+        getActiveConnectionId: () => store.get()?.connectionId ?? null,
+        rendererOrigin: RENDERER_ORIGIN,
+      },
+    );
+    expect(missingHeaderRes.status).toBe(403);
+    expect(upstreamHits).toBe(0);
+
+    // 2. Omitted getActiveConnectionId callback -> fail-closed 403, 0 upstream hits
+    const omittedGuardRes = await handleCeProxyRequest(
+      new Request(`${proxyBase}/api/compiler/g142/compile`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: conn1.connectionId,
+        },
+        body: JSON.stringify({ source: 'int a;' }),
+      }),
+      {
+        allowlist,
+        rendererOrigin: RENDERER_ORIGIN,
+      },
+    );
+    expect(omittedGuardRes.status).toBe(403);
+    expect(upstreamHits).toBe(0);
+
+    // 3. Valid connectionId succeeds, injects matching auth, and NEVER forwards x-ce-connection-id upstream
+    const okRes = await handleCeProxyRequest(
+      new Request(`${proxyBase}/api/compiler/g142/compile`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: conn1.connectionId,
+        },
+        body: JSON.stringify({ source: 'int a;' }),
+      }),
+      {
+        allowlist,
+        getActiveAuthHeaders: (o, cid) => store.getAuthHeadersForOrigin(o, cid),
+        getActiveConnectionId: () => store.get()?.connectionId ?? null,
+        rendererOrigin: RENDERER_ORIGIN,
+      },
+    );
+    expect(okRes.status).toBe(200);
+    expect(upstreamHits).toBe(1);
+    expect(lastHeaders.authorization).toBe('Bearer token-conn-1');
+    expect(lastHeaders[CE_PROXY_CONNECTION_ID_HEADER]).toBeUndefined();
+
+    // 4. Reconnecting to the SAME origin rotates connectionId; stale conn1 header MUST fail closed with 409
+    const conn2 = await store.save({
+      serverUrl: origin,
+      serverLabel: 'ce-1-rotated',
+      authHeader: 'Bearer token-conn-2',
+      languageCount: 1,
+    });
+    expect(conn2.connectionId).not.toBe(conn1.connectionId);
+    expect(store.getAuthHeadersForOrigin(origin, conn1.connectionId)).toBeNull();
+    expect(store.getAuthHeadersForOrigin(origin, conn2.connectionId)).toEqual({
+      authorization: 'Bearer token-conn-2',
+    });
+
+    const staleRes = await handleCeProxyRequest(
+      new Request(`${proxyBase}/api/compiler/g142/compile`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: conn1.connectionId,
+        },
+        body: JSON.stringify({ source: 'int stale;' }),
+      }),
+      {
+        allowlist,
+        getActiveAuthHeaders: (o, cid) => store.getAuthHeadersForOrigin(o, cid),
+        getActiveConnectionId: () => store.get()?.connectionId ?? null,
+        rendererOrigin: RENDERER_ORIGIN,
+      },
+    );
+    expect(staleRes.status).toBe(409);
+    expect(upstreamHits).toBe(1);
+
+    // 5. After clear(), active connectionId is null -> 403, 0 upstream hits
+    await store.clear();
+    const afterClearRes = await handleCeProxyRequest(
+      new Request(`${proxyBase}/api/compiler/g142/compile`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: RENDERER_ORIGIN,
+          [CE_PROXY_CONNECTION_ID_HEADER]: conn2.connectionId,
+        },
+        body: JSON.stringify({ source: 'int after_clear;' }),
+      }),
+      {
+        allowlist: new CeServerOriginAllowlist(null, [origin]),
+        getActiveConnectionId: () => store.get()?.connectionId ?? null,
+        rendererOrigin: RENDERER_ORIGIN,
+      },
+    );
+    expect(afterClearRes.status).toBe(403);
+    expect(upstreamHits).toBe(1);
+  });
+
+  it('prevents concurrent save/clear race resurrection and serializes cross-instance canonical-path disk writes on Windows', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'ce-concurrency-test-'));
+    cleanups.push(() => rm(tempDir, { force: true, recursive: true }));
+
+    const storageDir = path.join(tempDir, 'compiler-explorer-companion');
+    const allowlistPath = path.join(storageDir, 'proxy-allowlist.json');
+    const connectionPath = path.join(storageDir, 'connection.json');
+
+    const cipher: CeSecretCipher = {
+      isAvailable: () => true,
+      encrypt: (plain) => Buffer.from(`enc:${plain}`, 'utf8').toString('base64'),
+      decrypt: (ct) => {
+        const decoded = Buffer.from(ct, 'base64').toString('utf8');
+        if (!decoded.startsWith('enc:')) throw new Error('corrupt');
+        return decoded.slice(4);
+      },
+    };
+
+    // 1. Interleaved save() followed by clear() on the same store: FIFO mutex prevents resurrection
+    const allowlist1 = new CeServerOriginAllowlist(allowlistPath);
+    const store1 = new CeConnectionStore(connectionPath, allowlist1, cipher);
+    await Promise.all([
+      store1.save({
+        serverUrl: 'http://127.0.0.1:12001',
+        serverLabel: 's1',
+        authHeader: 'Bearer tok-1',
+      }),
+      store1.save({
+        serverUrl: 'http://127.0.0.1:12002',
+        serverLabel: 's2',
+        authHeader: 'Bearer tok-2',
+      }),
+      store1.clear(),
+    ]);
+    expect(store1.get()).toBeNull();
+    expect(allowlist1.list()).toEqual([]);
+
+    const verifyEmpty = new CeConnectionStore(
+      connectionPath,
+      new CeServerOriginAllowlist(allowlistPath),
+      cipher,
+    );
+    expect(await verifyEmpty.load()).toBeNull();
+
+    // 2. Concurrent writes across TWO separate store/allowlist instances sharing the SAME canonical path
+    //    (including alternate slash/case path spelling on Windows) -> zero EPERM, zero leftover .tmp files
+    const altConnectionPath =
+      process.platform === 'win32'
+        ? connectionPath.replace(/connection\.json$/u, 'CONNECTION.JSON')
+        : connectionPath;
+    const altAllowlistPath =
+      process.platform === 'win32'
+        ? allowlistPath.replace(/proxy-allowlist\.json$/u, 'PROXY-ALLOWLIST.JSON')
+        : allowlistPath;
+    const storeA = new CeConnectionStore(
+      connectionPath,
+      new CeServerOriginAllowlist(allowlistPath),
+      cipher,
+    );
+    const storeB = new CeConnectionStore(
+      altConnectionPath,
+      new CeServerOriginAllowlist(altAllowlistPath),
+      cipher,
+    );
+
+    const ops: Array<Promise<unknown>> = [];
+    for (let i = 0; i < 16; i += 1) {
+      const targetStore = i % 2 === 0 ? storeA : storeB;
+      ops.push(
+        targetStore.save({
+          serverUrl: `http://127.0.0.1:${13000 + i}`,
+          serverLabel: `multi-${i}`,
+          authHeader: `Bearer multi-tok-${i}`,
+          languageCount: i,
+        }),
+      );
+      if (i % 5 === 0) {
+        ops.push(targetStore.load());
+      }
+    }
+    await Promise.all(ops);
+
+    // Final file on disk must be valid JSON with zero plaintext secret and zero .tmp leftovers
+    const rawFinal = await readFile(connectionPath, 'utf8');
+    const parsedFinal = JSON.parse(rawFinal) as { serverUrl?: string; authHeaderEncrypted?: string };
+    expect(parsedFinal.serverUrl).toMatch(/^http:\/\/127\.0\.0\.1:130\d\d$/u);
+    expect(rawFinal).not.toContain('Bearer multi-tok-');
+    expect(typeof parsedFinal.authHeaderEncrypted).toBe('string');
+
+    const entries = await readdir(storageDir);
+    expect(entries.filter((name) => name.endsWith('.tmp'))).toEqual([]);
+  });
+
+  it('enforces connectionMutationEpoch so stale/concurrent connect attempts cannot resurrect cleared state or bind wrong credentials', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'ce-epoch-test-'));
+    cleanups.push(() => rm(tempDir, { force: true, recursive: true }));
+
+    const allowlist = new CeServerOriginAllowlist(path.join(tempDir, 'allowlist.json'));
+    const store = new CeConnectionStore(path.join(tempDir, 'connection.json'), allowlist);
+
+    let clearedAuthCacheCount = 0;
+    let epoch = 0;
+
+    let resolveSlowVerify!: () => void;
+    let slowVerifyStarted!: () => void;
+    const slowVerifyStartedPromise = new Promise<void>((resolve) => {
+      slowVerifyStarted = resolve;
+    });
+
+    const coordinator = createCeConnectionCoordinator({
+      store,
+      getMutationEpoch: () => epoch,
+      bumpMutationEpoch: () => {
+        epoch += 1;
+        return epoch;
+      },
+      onClearAuthCache: async () => {
+        clearedAuthCacheCount += 1;
+      },
+      verifyConnection: async ({ serverUrl, auth, signal }) => {
+        const origin = new URL(serverUrl).origin;
+        const authHeader =
+          auth?.mode === 'bearer' ? `Bearer ${auth.token}` : null;
+        if (origin === 'http://127.0.0.1:14001') {
+          slowVerifyStarted();
+          await new Promise<void>((resolve) => {
+            resolveSlowVerify = resolve;
+          });
+          // Intentionally resolve even if aborted to prove epoch check still rejects stale commit!
+          void signal;
+        }
+        return {
+          serverUrl,
+          serverOrigin: origin,
+          serverLabel: new URL(origin).host,
+          authMode: auth?.mode ?? 'none',
+          authHeader,
+          languageCount: 3,
+          sampleLanguages: ['C++'],
+        };
+      },
+    });
+
+    // 1. Slow connect(Server A) races with disconnect() -> disconnect wins, slow connect CANNOT resurrect cleared state
+    const slowConnectPromise = coordinator.connect({
+      serverUrl: 'http://127.0.0.1:14001',
+      auth: { mode: 'bearer', token: 'token-server-a' },
+    });
+    await slowVerifyStartedPromise;
+    await coordinator.disconnect();
+    resolveSlowVerify();
+
+    await expect(slowConnectPromise).rejects.toThrow(/superseded/i);
+    expect(store.get()).toBeNull();
+    expect(allowlist.list()).toEqual([]);
+    expect(store.getAuthHeadersForOrigin('http://127.0.0.1:14001')).toBeNull();
+
+    // 2. Slow connect(Server A, token-a) races with fast connect(Server B, token-b) -> Server B wins, zero wrong creds
+    const slowStarted2 = new Promise<void>((resolve) => {
+      slowVerifyStarted = resolve;
+    });
+    const slowConnectA = coordinator.connect({
+      serverUrl: 'http://127.0.0.1:14001',
+      auth: { mode: 'bearer', token: 'stale-token-a' },
+    });
+    await slowStarted2;
+
+    const fastConnectB = await coordinator.connect({
+      serverUrl: 'http://127.0.0.1:14002',
+      auth: { mode: 'bearer', token: 'fresh-token-b' },
+    });
+    resolveSlowVerify();
+
+    await expect(slowConnectA).rejects.toThrow(/superseded/i);
+    expect(store.get()?.serverOrigin).toBe('http://127.0.0.1:14002');
+    expect(store.get()?.connectionId).toBe(fastConnectB.connectionId);
+    expect(allowlist.list()).toEqual(['http://127.0.0.1:14002']);
+    expect(store.getAuthHeadersForOrigin('http://127.0.0.1:14001')).toBeNull();
+    expect(store.getAuthHeadersForOrigin('http://127.0.0.1:14002')).toEqual({
+      authorization: 'Bearer fresh-token-b',
+    });
+
+    // 3. Invalid URL fails synchronously BEFORE bumping epoch and preserves Server B
+    const epochBeforeInvalid = coordinator.getMutationEpoch();
+    await expect(
+      coordinator.connect({ serverUrl: 'file:///etc/passwd', auth: { mode: 'none' } }),
+    ).rejects.toThrow();
+    expect(coordinator.getMutationEpoch()).toBe(epochBeforeInvalid);
+    expect(store.get()?.serverOrigin).toBe('http://127.0.0.1:14002');
+
+    // 4. Same-origin credential rotation rotates connectionId and clears auth cache
+    const beforeCacheClears = clearedAuthCacheCount;
+    const rotatedB = await coordinator.connect({
+      serverUrl: 'http://127.0.0.1:14002',
+      auth: { mode: 'bearer', token: 'rotated-token-b2' },
+    });
+    expect(rotatedB.connectionId).not.toBe(fastConnectB.connectionId);
+    expect(clearedAuthCacheCount).toBe(beforeCacheClears + 1);
+    expect(store.getAuthHeadersForOrigin('http://127.0.0.1:14002', fastConnectB.connectionId)).toBeNull();
+    expect(store.getAuthHeadersForOrigin('http://127.0.0.1:14002', rotatedB.connectionId)).toEqual({
+      authorization: 'Bearer rotated-token-b2',
+    });
   });
 });

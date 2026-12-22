@@ -70,11 +70,17 @@ export const App: React.FC = () => {
   const [hoveredSourceLine, setHoveredSourceLine] = useState<number | null>(null);
   const [lockedSourceLine, setLockedSourceLine] = useState<number | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [copilotResetKey, setCopilotResetKey] = useState(0);
 
   const compileAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    const detach = attachPassiveNimiLifecycle();
+    const detach = attachPassiveNimiLifecycle({
+      onAccountSessionCleared: () => {
+        // Clear account-scoped AI copilot state on sign-out/revocation while preserving local editor & CE session.
+        setCopilotResetKey((prev) => prev + 1);
+      },
+    });
     return () => {
       detach();
     };
@@ -188,6 +194,7 @@ export const App: React.FC = () => {
         }
       } catch (error) {
         if (!controller.signal.aborted) {
+          setCompileResult(null);
           setCompileError(
             error instanceof Error
               ? error.message
@@ -310,6 +317,7 @@ export const App: React.FC = () => {
               }
             } catch (compileErr) {
               if (!controller.signal.aborted) {
+                setCompileResult(null);
                 setCompileError(
                   compileErr instanceof Error ? compileErr.message : 'Initial compilation failed.',
                 );
@@ -410,18 +418,33 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleDisconnect = async () => {
+  const resetServerScopedState = useCallback(() => {
     compileAbortRef.current?.abort();
+    compileAbortRef.current = null;
+    setCompiling(false);
+    setFormatting(false);
+    setCopilotOpen(false);
+    setCopilotResetKey((prev) => prev + 1);
+    setLanguages([]);
+    setFormatters([]);
+    setSelectedLangId('');
+    setCompilers([]);
+    setCompilerQuery('');
+    setSelectedCompilerId('');
+    setCompileResult(null);
+    setServerError(null);
+    setCompileError(null);
+    setHoveredSourceLine(null);
+    setLockedSourceLine(null);
+  }, []);
+
+  const handleDisconnect = async () => {
+    resetServerScopedState();
     const host = getCeHostBridge();
     await host?.disconnect().catch(() => undefined);
     setSession(null);
     setSwitchingServer(false);
-    setCopilotOpen(false);
-    setLanguages([]);
-    setCompilers([]);
-    setCompileResult(null);
-    setServerError(null);
-    setCompileError(null);
+    setSource('');
   };
 
   if (booting) {
@@ -438,6 +461,7 @@ export const App: React.FC = () => {
       <ConnectServerView
         initialServerUrl={session?.serverUrl}
         onConnected={(nextSession) => {
+          resetServerScopedState();
           setSession(nextSession);
           setSwitchingServer(false);
         }}
@@ -641,6 +665,7 @@ export const App: React.FC = () => {
       </main>
 
       <AssemblyCopilotDrawer
+        key={copilotResetKey}
         open={copilotOpen}
         context={{
           serverLabel: session.serverLabel,

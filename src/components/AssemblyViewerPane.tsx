@@ -153,7 +153,18 @@ export const AssemblyViewerPane: React.FC<AssemblyViewerPaneProps> = ({
           </div>
         )}
 
-        {!compileResult && !compiling && (
+        {!compileResult && !compiling && compileError && (
+          <div className="flex h-full flex-col items-center justify-center gap-2 p-8 text-center text-sm text-[var(--ce-rose)]">
+            <AlertTriangle className="h-5 w-5" />
+            <div className="font-semibold">Compilation failed or server unreachable</div>
+            <p className="m-0 max-w-md text-xs text-[var(--ce-text-muted)]">
+              No assembly output is shown because the connected Compiler Explorer server did not
+              return a valid compilation result. Check the error banner above or switch servers.
+            </p>
+          </div>
+        )}
+
+        {!compileResult && !compiling && !compileError && (
           <div className="flex h-full items-center justify-center p-8 text-center text-sm text-[var(--ce-text-muted)]">
             Click <strong>Compile</strong> (or press <code>Ctrl+Enter</code>) to request real
             assembly from your connected Compiler Explorer server.

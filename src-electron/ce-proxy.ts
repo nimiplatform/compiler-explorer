@@ -1,7 +1,9 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 export const CE_PROXY_PREFIX = '/_ce_proxy';
+export const CE_PROXY_CONNECTION_ID_HEADER = 'x-ce-connection-id';
 export const INTERNAL_CE_COMPANION_ORIGIN = 'https://compiler-explorer.invalid';
 export const DEFAULT_GODBOLT_URL = 'https://godbolt.org';
 
@@ -34,19 +36,40 @@ const BLOCKED_METADATA_HOSTS = new Set([
 ]);
 
 const ALLOWED_METHODS = new Set(['DELETE', 'GET', 'HEAD', 'PATCH', 'POST', 'PUT']);
+const MUTATING_METHODS = new Set(['DELETE', 'PATCH', 'POST', 'PUT']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_REDIRECT_HOPS = 3;
+const TRANSIENT_WINDOWS_FS_ERROR_CODES = new Set(['EACCES', 'EBUSY', 'EPERM']);
 
-export const CREDENTIAL_REQUEST_HEADERS = ['authorization', 'cookie'] as const;
+export const CREDENTIAL_REQUEST_HEADERS = [
+  'authorization',
+  'cookie',
+  'proxy-authorization',
+  'x-api-key',
+  'x-auth-token',
+  'x-access-token',
+  'api-key',
+] as const;
+
+const SENSITIVE_HEADER_PATTERN =
+  /(?:^|[-_])(auth|authorization|cookie|token|api[-_]?key|secret|session|credential)/iu;
+
+const CREDENTIAL_QUERY_PARAM_PATTERN =
+  /^(?:access[-_]?token|refresh[-_]?token|id[-_]?token|auth(?:[-_]?token)?|token|api[-_]?key|apikey|x[-_]?api[-_]?key|x[-_]?auth[-_]?token|x[-_]?access[-_]?token|private[-_]?token|bearer|jwt|secret|client[-_]?secret|pass(?:word|wd)?|pwd|session(?:[-_]?id)?|sessionid|cookie|credential|credentials|key|sig|signature)$/iu;
 
 const FORWARDED_REQUEST_HEADERS = [
   'accept',
   'accept-language',
-  ...CREDENTIAL_REQUEST_HEADERS,
+  'api-key',
+  'authorization',
   'cache-control',
   'content-type',
+  'cookie',
   'if-modified-since',
   'if-none-match',
+  'x-access-token',
+  'x-api-key',
+  'x-auth-token',
 ] as const;
 
 const STRIPPED_RESPONSE_HEADERS = new Set([
@@ -64,8 +87,134 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
   'trailer',
   'transfer-encoding',
   'upgrade',
+  'www-authenticate',
   'x-frame-options',
 ]);
+
+class FifoAsyncMutex {
+  private tail: Promise<void> = Promise.resolve();
+
+  run<T>(task: () => Promise<T>): Promise<T> {
+    const execution = this.tail.then(task, task);
+    this.tail = execution.then(
+      () => undefined,
+      () => undefined,
+    );
+    return execution;
+  }
+}
+
+const canonicalPathDiskQueues = new Map<string, Promise<void>>();
+
+function canonicalStoragePath(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+export function enqueueCanonicalPathDiskOp<T>(
+  filePath: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const key = canonicalStoragePath(filePath);
+  const previous = canonicalPathDiskQueues.get(key) ?? Promise.resolve();
+  const execution = previous.then(task, task);
+  const tail = execution.then(
+    () => undefined,
+    () => undefined,
+  );
+  canonicalPathDiskQueues.set(key, tail);
+  void tail.finally(() => {
+    if (canonicalPathDiskQueues.get(key) === tail) {
+      canonicalPathDiskQueues.delete(key);
+    }
+  });
+  return execution;
+}
+
+function isTransientWindowsFsError(error: unknown): boolean {
+  if (process.platform !== 'win32' || !error || typeof error !== 'object') {
+    return false;
+  }
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && TRANSIENT_WINDOWS_FS_ERROR_CODES.has(code);
+}
+
+async function retryTransientWindowsFsOp<T>(op: () => Promise<T>, maxRetries = 4): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await op();
+    } catch (error) {
+      if (!isTransientWindowsFsError(error) || attempt >= maxRetries) {
+        throw error;
+      }
+      const delayMs = 10 * 2 ** attempt;
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+async function readFileSerialized(filePath: string): Promise<string> {
+  return enqueueCanonicalPathDiskOp(filePath, () =>
+    retryTransientWindowsFsOp(() => readFile(filePath, 'utf8')),
+  );
+}
+
+async function removeFileSerialized(filePath: string): Promise<void> {
+  await enqueueCanonicalPathDiskOp(filePath, () =>
+    retryTransientWindowsFsOp(() => rm(filePath, { force: true })),
+  );
+}
+
+async function writeFileAtomic0600(filePath: string, content: string): Promise<void> {
+  await enqueueCanonicalPathDiskOp(filePath, async () => {
+    const dir = path.dirname(filePath);
+    await mkdir(dir, { mode: 0o700, recursive: true });
+    const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(tempPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      try {
+        await chmod(tempPath, 0o600);
+      } catch {
+        // Best-effort on platforms where POSIX mode bits are not enforced.
+      }
+      await retryTransientWindowsFsOp(() => rename(tempPath, filePath));
+      try {
+        await chmod(filePath, 0o600);
+      } catch {
+        // Best-effort on platforms where POSIX mode bits are not enforced.
+      }
+    } catch (error) {
+      await retryTransientWindowsFsOp(() => rm(tempPath, { force: true })).catch(() => undefined);
+      throw error;
+    }
+  });
+}
+
+export function stripCredentialHeaders(headers: Headers): void {
+  for (const headerName of CREDENTIAL_REQUEST_HEADERS) {
+    headers.delete(headerName);
+  }
+  for (const key of [...headers.keys()]) {
+    if (SENSITIVE_HEADER_PATTERN.test(key)) {
+      headers.delete(key);
+    }
+  }
+}
+
+export function stripCredentialQueryParams(url: URL): URL {
+  const keysToDelete: string[] = [];
+  for (const key of url.searchParams.keys()) {
+    if (CREDENTIAL_QUERY_PARAM_PATTERN.test(key)) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    url.searchParams.delete(key);
+  }
+  return url;
+}
 
 export type CeAuthMode = 'none' | 'bearer' | 'basic';
 
@@ -83,7 +232,11 @@ export interface CeSecretCipher {
 export interface CeProxyHandlerOptions {
   readonly allowlist: CeServerOriginAllowlist;
   readonly fetchImpl?: typeof fetch;
-  readonly getActiveAuthHeaders?: (targetOrigin: string) => Record<string, string> | null;
+  readonly getActiveAuthHeaders?: (
+    targetOrigin: string,
+    expectedConnectionId?: string | null,
+  ) => Record<string, string> | null;
+  readonly getActiveConnectionId?: () => string | null;
   readonly rendererOrigin: string;
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
@@ -95,20 +248,24 @@ export interface ParsedCeProxyTarget {
 }
 
 export interface CeConnectionProfile {
+  readonly connectionId: string;
   readonly serverUrl: string;
   readonly serverOrigin: string;
   readonly serverLabel: string;
   readonly authMode: CeAuthMode;
   readonly authHeader: string | null;
+  readonly credentialsSessionOnly?: boolean;
   readonly languageCount: number;
   readonly connectedAt: string;
 }
 
 export interface PublicCeConnectionProfile {
+  readonly connectionId: string;
   readonly serverUrl: string;
   readonly serverOrigin: string;
   readonly serverLabel: string;
   readonly authMode: CeAuthMode;
+  readonly credentialsSessionOnly?: boolean;
   readonly languageCount: number;
   readonly connectedAt: string;
 }
@@ -146,10 +303,12 @@ export function toPublicConnectionProfile(
   profile: CeConnectionProfile,
 ): PublicCeConnectionProfile {
   return {
+    connectionId: profile.connectionId,
     serverUrl: profile.serverUrl,
     serverOrigin: profile.serverOrigin,
     serverLabel: profile.serverLabel,
     authMode: profile.authMode,
+    ...(profile.credentialsSessionOnly ? { credentialsSessionOnly: true } : {}),
     languageCount: profile.languageCount,
     connectedAt: profile.connectedAt,
   };
@@ -231,6 +390,7 @@ export function validateCeAuthHeader(rawAuthHeader: string | null | undefined): 
 export class CeServerOriginAllowlist {
   private readonly origins = new Set<string>();
   private readonly storageFilePath: null | string;
+  private readonly mutex = new FifoAsyncMutex();
 
   constructor(storageFilePath: null | string = null, initialUrls: readonly string[] = []) {
     this.storageFilePath = storageFilePath;
@@ -245,16 +405,20 @@ export class CeServerOriginAllowlist {
 
   async allowOrigin(rawUrl: string): Promise<string> {
     const canonical = validateCeServerOrigin(rawUrl);
-    if (!this.origins.has(canonical)) {
-      this.origins.add(canonical);
-      await this.persist();
-    }
-    return canonical;
+    return this.mutex.run(async () => {
+      if (!this.origins.has(canonical)) {
+        this.origins.add(canonical);
+        await this.persistUnlocked();
+      }
+      return canonical;
+    });
   }
 
   async clear(): Promise<void> {
-    this.origins.clear();
-    await this.persist();
+    await this.mutex.run(async () => {
+      this.origins.clear();
+      await this.persistUnlocked();
+    });
   }
 
   isAllowed(origin: string): boolean {
@@ -274,26 +438,28 @@ export class CeServerOriginAllowlist {
     if (!this.storageFilePath) {
       return;
     }
-    try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as { origins?: unknown };
-      if (!Array.isArray(parsed?.origins)) {
-        return;
-      }
-      this.origins.clear();
-      for (const item of parsed.origins) {
-        if (typeof item !== 'string') {
-          continue;
+    await this.mutex.run(async () => {
+      try {
+        const raw = await readFileSerialized(this.storageFilePath!);
+        const parsed = JSON.parse(raw) as { origins?: unknown };
+        if (!Array.isArray(parsed?.origins)) {
+          return;
         }
-        try {
-          this.origins.add(validateCeServerOrigin(item));
-        } catch {
-          // Skip invalid or retired origins.
+        this.origins.clear();
+        for (const item of parsed.origins) {
+          if (typeof item !== 'string') {
+            continue;
+          }
+          try {
+            this.origins.add(validateCeServerOrigin(item));
+          } catch {
+            // Skip invalid or retired origins.
+          }
         }
+      } catch {
+        // Allowlist file does not exist yet on fresh install.
       }
-    } catch {
-      // Allowlist file does not exist yet on fresh install.
-    }
+    });
   }
 
   async syncOrigins(rawUrls: readonly string[]): Promise<readonly string[]> {
@@ -304,29 +470,49 @@ export class CeServerOriginAllowlist {
       }
       next.add(validateCeServerOrigin(item));
     }
-    this.origins.clear();
-    for (const origin of next) {
-      this.origins.add(origin);
-    }
-    await this.persist();
-    return this.list();
+    return this.mutex.run(async () => {
+      this.origins.clear();
+      for (const origin of next) {
+        this.origins.add(origin);
+      }
+      await this.persistUnlocked();
+      return this.list();
+    });
   }
 
-  private async persist(): Promise<void> {
+  private async persistUnlocked(): Promise<void> {
     if (!this.storageFilePath) {
       return;
     }
-    const dir = path.dirname(this.storageFilePath);
-    await mkdir(dir, { mode: 0o700, recursive: true });
-    await writeFile(
+    await writeFileAtomic0600(
       this.storageFilePath,
       `${JSON.stringify({ origins: this.list() }, null, 2)}\n`,
-      { encoding: 'utf8', mode: 0o600 },
     );
   }
 }
 
+const LEGACY_PLAINTEXT_SECRET_KEYS = [
+  'authHeader',
+  'authorization',
+  'token',
+  'bearerToken',
+  'password',
+  'basicPassword',
+  'apiKey',
+] as const;
+
+function hasLegacyPlaintextSecretKeys(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return false;
+  }
+  const record = parsed as Record<string, unknown>;
+  return LEGACY_PLAINTEXT_SECRET_KEYS.some(
+    (key) => Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined && record[key] !== null,
+  );
+}
+
 interface StoredConnectionFilePayload {
+  readonly connectionId?: unknown;
   readonly serverUrl?: unknown;
   readonly serverLabel?: unknown;
   readonly authHeader?: unknown;
@@ -335,8 +521,27 @@ interface StoredConnectionFilePayload {
   readonly connectedAt?: unknown;
 }
 
+export interface CeConnectionMutationOptions {
+  readonly mutationEpoch?: number;
+  readonly shouldCommit?: () => boolean;
+}
+
+function normalizeStoredConnectionId(raw: unknown): string {
+  if (
+    typeof raw === 'string'
+    && raw.trim().length > 0
+    && raw.trim().length <= 128
+    && !hasControlChars(raw)
+  ) {
+    return raw.trim();
+  }
+  return randomUUID();
+}
+
 export class CeConnectionStore {
   private current: CeConnectionProfile | null = null;
+  private lastCommittedEpoch = 0;
+  private readonly mutex = new FifoAsyncMutex();
 
   constructor(
     private readonly storageFilePath: null | string,
@@ -352,8 +557,18 @@ export class CeConnectionStore {
     return this.current ? toPublicConnectionProfile(this.current) : null;
   }
 
-  getAuthHeadersForOrigin(targetOrigin: string): Record<string, string> | null {
+  getAuthHeadersForOrigin(
+    targetOrigin: string,
+    expectedConnectionId?: string | null,
+  ): Record<string, string> | null {
     if (!this.current || !this.current.authHeader) {
+      return null;
+    }
+    if (
+      expectedConnectionId !== undefined
+      && expectedConnectionId !== null
+      && this.current.connectionId !== expectedConnectionId
+    ) {
       return null;
     }
     try {
@@ -373,68 +588,145 @@ export class CeConnectionStore {
     if (!this.storageFilePath) {
       return this.current;
     }
-    try {
-      const raw = await readFile(this.storageFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as StoredConnectionFilePayload;
-      const serverUrl = normalizeCeServerUrl(
-        typeof parsed?.serverUrl === 'string' ? parsed.serverUrl : '',
-      );
-      const serverOrigin = new URL(serverUrl).origin;
-
-      let rawAuthHeader: string | null = null;
-      if (
-        typeof parsed?.authHeaderEncrypted === 'string'
-        && parsed.authHeaderEncrypted.trim()
-      ) {
-        if (!this.cipher?.isAvailable()) {
-          this.current = null;
-          return null;
-        }
-        rawAuthHeader = this.cipher.decrypt(parsed.authHeaderEncrypted);
-      } else if (typeof parsed?.authHeader === 'string' && parsed.authHeader.trim()) {
-        rawAuthHeader = parsed.authHeader;
+    return this.mutex.run(async () => {
+      let parsed: StoredConnectionFilePayload | null = null;
+      try {
+        const raw = await readFileSerialized(this.storageFilePath!);
+        parsed = JSON.parse(raw) as StoredConnectionFilePayload;
+      } catch {
+        this.current = null;
+        await this.allowlist.clear();
+        return null;
       }
 
-      const validatedAuth = validateCeAuthHeader(rawAuthHeader);
-      const serverLabel =
-        typeof parsed?.serverLabel === 'string' && parsed.serverLabel.trim()
-          ? parsed.serverLabel.trim().slice(0, 160)
-          : new URL(serverOrigin).host;
-      const languageCount =
-        typeof parsed?.languageCount === 'number'
-        && Number.isSafeInteger(parsed.languageCount)
-        && parsed.languageCount >= 0
-          ? parsed.languageCount
-          : 0;
-      const connectedAt =
-        typeof parsed?.connectedAt === 'string' && parsed.connectedAt.trim()
-          ? parsed.connectedAt.trim()
-          : new Date().toISOString();
+      const hadLegacyPlaintext = hasLegacyPlaintextSecretKeys(parsed);
+      try {
+        const connectionId = normalizeStoredConnectionId(parsed?.connectionId);
+        const serverUrl = normalizeCeServerUrl(
+          typeof parsed?.serverUrl === 'string' ? parsed.serverUrl : '',
+        );
+        const serverOrigin = new URL(serverUrl).origin;
+        const serverLabel =
+          typeof parsed?.serverLabel === 'string' && parsed.serverLabel.trim()
+            ? parsed.serverLabel.trim().slice(0, 160)
+            : new URL(serverOrigin).host;
+        const languageCount =
+          typeof parsed?.languageCount === 'number'
+          && Number.isSafeInteger(parsed.languageCount)
+          && parsed.languageCount >= 0
+            ? parsed.languageCount
+            : 0;
+        const connectedAt =
+          typeof parsed?.connectedAt === 'string' && parsed.connectedAt.trim()
+            ? parsed.connectedAt.trim()
+            : new Date().toISOString();
 
-      this.current = {
-        serverUrl,
-        serverOrigin,
-        serverLabel,
-        authMode: validatedAuth.authMode,
-        authHeader: validatedAuth.authHeader,
-        languageCount,
-        connectedAt,
-      };
-      await this.allowlist.syncOrigins([serverOrigin]);
-      return this.current;
-    } catch {
-      this.current = null;
-      return null;
-    }
+        const encryptedBlob =
+          typeof parsed?.authHeaderEncrypted === 'string' && parsed.authHeaderEncrypted.trim()
+            ? parsed.authHeaderEncrypted.trim()
+            : null;
+
+        let rawAuthHeader: string | null = null;
+        if (encryptedBlob) {
+          if (!this.cipher?.isAvailable()) {
+            if (hadLegacyPlaintext) {
+              await writeFileAtomic0600(
+                this.storageFilePath!,
+                `${JSON.stringify(
+                  {
+                    connectionId,
+                    serverUrl,
+                    serverLabel,
+                    languageCount,
+                    connectedAt,
+                    authHeaderEncrypted: encryptedBlob,
+                  },
+                  null,
+                  2,
+                )}\n`,
+              );
+            }
+            this.current = null;
+            await this.allowlist.clear();
+            return null;
+          }
+          try {
+            rawAuthHeader = this.cipher.decrypt(encryptedBlob);
+          } catch {
+            if (hadLegacyPlaintext) {
+              await writeFileAtomic0600(
+                this.storageFilePath!,
+                `${JSON.stringify(
+                  {
+                    connectionId,
+                    serverUrl,
+                    serverLabel,
+                    languageCount,
+                    connectedAt,
+                    authHeaderEncrypted: encryptedBlob,
+                  },
+                  null,
+                  2,
+                )}\n`,
+              );
+            }
+            this.current = null;
+            await this.allowlist.clear();
+            return null;
+          }
+        }
+
+        // Purge any legacy plaintext secret fields from disk immediately; never trust plaintext disk secrets.
+        if (hadLegacyPlaintext) {
+          const sanitizedPayload: Record<string, unknown> = {
+            connectionId,
+            serverUrl,
+            serverLabel,
+            languageCount,
+            connectedAt,
+            ...(encryptedBlob ? { authHeaderEncrypted: encryptedBlob } : {}),
+          };
+          await writeFileAtomic0600(
+            this.storageFilePath!,
+            `${JSON.stringify(sanitizedPayload, null, 2)}\n`,
+          );
+        }
+
+        const validatedAuth = validateCeAuthHeader(rawAuthHeader);
+
+        await this.allowlist.syncOrigins([serverOrigin]);
+        this.current = {
+          connectionId,
+          serverUrl,
+          serverOrigin,
+          serverLabel,
+          authMode: validatedAuth.authMode,
+          authHeader: validatedAuth.authHeader,
+          languageCount,
+          connectedAt,
+        };
+        return this.current;
+      } catch {
+        if (hadLegacyPlaintext) {
+          await removeFileSerialized(this.storageFilePath!).catch(() => undefined);
+        }
+        this.current = null;
+        await this.allowlist.clear();
+        return null;
+      }
+    });
   }
 
-  async save(input: {
-    readonly serverUrl: string;
-    readonly serverLabel?: string;
-    readonly authHeader?: string | null;
-    readonly languageCount?: number;
-    readonly connectedAt?: string;
-  }): Promise<CeConnectionProfile> {
+  async save(
+    input: {
+      readonly serverUrl: string;
+      readonly serverLabel?: string;
+      readonly authHeader?: string | null;
+      readonly languageCount?: number;
+      readonly connectedAt?: string;
+    },
+    options?: CeConnectionMutationOptions,
+  ): Promise<CeConnectionProfile> {
     const serverUrl = normalizeCeServerUrl(input.serverUrl);
     const serverOrigin = new URL(serverUrl).origin;
     const validatedAuth = validateCeAuthHeader(input.authHeader);
@@ -453,51 +745,208 @@ export class CeConnectionStore {
         ? input.connectedAt.trim()
         : new Date().toISOString();
 
-    const next: CeConnectionProfile = {
-      serverUrl,
-      serverOrigin,
-      serverLabel,
-      authMode: validatedAuth.authMode,
-      authHeader: validatedAuth.authHeader,
-      languageCount,
-      connectedAt,
-    };
+    return this.mutex.run(async () => {
+      if (options?.shouldCommit && !options.shouldCommit()) {
+        throw new CeProxyValidationError(
+          'Connection save was superseded by a newer connection change.',
+          409,
+        );
+      }
+      if (
+        options?.mutationEpoch !== undefined
+        && options.mutationEpoch < this.lastCommittedEpoch
+      ) {
+        throw new CeProxyValidationError(
+          'Connection save was superseded by a newer connection change.',
+          409,
+        );
+      }
 
-    this.current = next;
-    await this.allowlist.syncOrigins([serverOrigin]);
+      let encryptedAuth: string | null = null;
+      let credentialsSessionOnly = false;
+      if (validatedAuth.authHeader) {
+        if (this.cipher?.isAvailable()) {
+          try {
+            const encrypted = this.cipher.encrypt(validatedAuth.authHeader);
+            if (typeof encrypted === 'string' && encrypted.trim()) {
+              encryptedAuth = encrypted;
+            }
+          } catch {
+            encryptedAuth = null;
+          }
+        }
+        if (!encryptedAuth) {
+          // Fail closed: keep secret strictly in session-only memory; never persist plaintext to disk.
+          credentialsSessionOnly = true;
+        }
+      }
 
-    if (this.storageFilePath) {
-      const dir = path.dirname(this.storageFilePath);
-      await mkdir(dir, { mode: 0o700, recursive: true });
-      const canEncrypt = Boolean(this.cipher?.isAvailable());
-      const diskPayload: Record<string, unknown> = {
-        serverUrl: next.serverUrl,
-        serverLabel: next.serverLabel,
-        languageCount: next.languageCount,
-        connectedAt: next.connectedAt,
-        ...(next.authHeader
-          ? canEncrypt
-            ? { authHeaderEncrypted: this.cipher!.encrypt(next.authHeader) }
-            : { authHeader: next.authHeader }
-          : {}),
+      const next: CeConnectionProfile = {
+        connectionId: randomUUID(),
+        serverUrl,
+        serverOrigin,
+        serverLabel,
+        authMode: validatedAuth.authMode,
+        authHeader: validatedAuth.authHeader,
+        ...(credentialsSessionOnly ? { credentialsSessionOnly: true } : {}),
+        languageCount,
+        connectedAt,
       };
-      await writeFile(
-        this.storageFilePath,
-        `${JSON.stringify(diskPayload, null, 2)}\n`,
-        { encoding: 'utf8', mode: 0o600 },
-      );
-    }
 
-    return next;
+      if (this.storageFilePath) {
+        const diskPayload: Record<string, unknown> = {
+          connectionId: next.connectionId,
+          serverUrl: next.serverUrl,
+          serverLabel: next.serverLabel,
+          languageCount: next.languageCount,
+          connectedAt: next.connectedAt,
+          ...(encryptedAuth ? { authHeaderEncrypted: encryptedAuth } : {}),
+        };
+        await writeFileAtomic0600(
+          this.storageFilePath,
+          `${JSON.stringify(diskPayload, null, 2)}\n`,
+        );
+      }
+
+      await this.allowlist.syncOrigins([serverOrigin]);
+      this.current = next;
+      if (options?.mutationEpoch !== undefined) {
+        this.lastCommittedEpoch = Math.max(this.lastCommittedEpoch, options.mutationEpoch);
+      }
+
+      return next;
+    });
   }
 
-  async clear(): Promise<void> {
-    this.current = null;
-    await this.allowlist.clear();
-    if (this.storageFilePath) {
-      await rm(this.storageFilePath, { force: true });
-    }
+  async clear(options?: Pick<CeConnectionMutationOptions, 'mutationEpoch'>): Promise<boolean> {
+    return this.mutex.run(async () => {
+      if (
+        options?.mutationEpoch !== undefined
+        && options.mutationEpoch < this.lastCommittedEpoch
+      ) {
+        return false;
+      }
+      this.current = null;
+      if (options?.mutationEpoch !== undefined) {
+        this.lastCommittedEpoch = Math.max(this.lastCommittedEpoch, options.mutationEpoch);
+      }
+      await this.allowlist.clear();
+      if (this.storageFilePath) {
+        await removeFileSerialized(this.storageFilePath);
+      }
+      return true;
+    });
   }
+}
+
+export interface CeConnectionCoordinatorOptions {
+  readonly store: CeConnectionStore;
+  readonly verifyConnection?: typeof verifyCeServerConnection;
+  readonly onClearAuthCache?: () => Promise<void>;
+  readonly getMutationEpoch?: () => number;
+  readonly bumpMutationEpoch?: () => number;
+}
+
+export interface CeConnectionCoordinator {
+  readonly connect: (input: {
+    readonly serverUrl: string;
+    readonly auth: CeAuthInput;
+  }) => Promise<CeConnectionProfile>;
+  readonly disconnect: () => Promise<void>;
+  readonly abortPending: () => void;
+  readonly getMutationEpoch: () => number;
+}
+
+/**
+ * Serializes connection switches and disconnects with a monotonic `connectionMutationEpoch`
+ * so concurrent or stale `connect` / `disconnect` calls can never resurrect cleared state
+ * or bind credentials from a superseded connection attempt.
+ */
+export function createCeConnectionCoordinator(
+  options: CeConnectionCoordinatorOptions,
+): CeConnectionCoordinator {
+  const verifyFn = options.verifyConnection ?? verifyCeServerConnection;
+  let internalEpoch = 0;
+  const getEpoch = options.getMutationEpoch ?? (() => internalEpoch);
+  const bumpEpoch =
+    options.bumpMutationEpoch
+    ?? (() => {
+      internalEpoch += 1;
+      return internalEpoch;
+    });
+
+  let activeConnectController: AbortController | null = null;
+
+  const abortPending = (): void => {
+    activeConnectController?.abort();
+    activeConnectController = null;
+  };
+
+  return {
+    connect: async ({ serverUrl, auth }) => {
+      // Validate inputs synchronously before bumping epoch so typos never clobber an active connection.
+      const normalizedServerUrl = normalizeCeServerUrl(serverUrl);
+      buildCeAuthHeader(auth);
+
+      abortPending();
+      const mutationEpoch = bumpEpoch();
+      const controller = new AbortController();
+      activeConnectController = controller;
+
+      try {
+        const verified = await verifyFn({
+          serverUrl: normalizedServerUrl,
+          auth,
+          signal: controller.signal,
+        });
+
+        if (mutationEpoch !== getEpoch() || controller.signal.aborted) {
+          throw new CeProxyValidationError(
+            'Connection request was superseded by a newer connection change.',
+            409,
+          );
+        }
+
+        const previous = options.store.get();
+        const saved = await options.store.save(
+          {
+            serverUrl: verified.serverUrl,
+            serverLabel: verified.serverLabel,
+            authHeader: verified.authHeader,
+            languageCount: verified.languageCount,
+          },
+          {
+            mutationEpoch,
+            shouldCommit: () => mutationEpoch === getEpoch() && !controller.signal.aborted,
+          },
+        );
+
+        if (
+          previous
+          && (previous.serverOrigin !== saved.serverOrigin
+            || previous.connectionId !== saved.connectionId)
+        ) {
+          await options.onClearAuthCache?.().catch(() => undefined);
+        }
+
+        return saved;
+      } finally {
+        if (activeConnectController === controller) {
+          activeConnectController = null;
+        }
+      }
+    },
+    disconnect: async () => {
+      abortPending();
+      const mutationEpoch = bumpEpoch();
+      const cleared = await options.store.clear({ mutationEpoch });
+      if (cleared) {
+        await options.onClearAuthCache?.().catch(() => undefined);
+      }
+    },
+    abortPending,
+    getMutationEpoch: getEpoch,
+  };
 }
 
 export function normalizeCeServerUrl(rawUrl: string): string {
@@ -688,22 +1137,37 @@ export async function handleCeProxyRequest(
     );
   }
 
+  const isMutating = MUTATING_METHODS.has(method);
+  let boundConnectionId: string | null = null;
+  if (isMutating) {
+    const suppliedConnectionId = request.headers.get(CE_PROXY_CONNECTION_ID_HEADER)?.trim() ?? '';
+    const activeConnectionId = options.getActiveConnectionId?.() ?? null;
+    if (!suppliedConnectionId || !activeConnectionId) {
+      return Response.json(
+        {
+          error:
+            'Mutating Compiler Explorer proxy request requires a valid active connection ID.',
+        },
+        { status: 403 },
+      );
+    }
+    if (suppliedConnectionId !== activeConnectionId) {
+      return Response.json(
+        {
+          error:
+            'Mutating Compiler Explorer proxy request was rejected because the active connection changed.',
+        },
+        { status: 409 },
+      );
+    }
+    boundConnectionId = activeConnectionId;
+  }
+
   const forwardedHeaders = new Headers();
   for (const headerName of FORWARDED_REQUEST_HEADERS) {
     const value = request.headers.get(headerName);
     if (value && !hasControlChars(value)) {
       forwardedHeaders.set(headerName, value);
-    }
-  }
-
-  if (!forwardedHeaders.has('authorization') && options.getActiveAuthHeaders) {
-    const activeHeaders = options.getActiveAuthHeaders(parsedTarget.targetOrigin);
-    if (activeHeaders) {
-      for (const [key, value] of Object.entries(activeHeaders)) {
-        if (value && !hasControlChars(value)) {
-          forwardedHeaders.set(key, value);
-        }
-      }
     }
   }
 
@@ -718,6 +1182,36 @@ export async function handleCeProxyRequest(
 
   const hasBody = method !== 'GET' && method !== 'HEAD';
   const bufferedBody = hasBody && request.body ? await request.arrayBuffer() : undefined;
+
+  if (isMutating && boundConnectionId !== null) {
+    const currentConnectionId = options.getActiveConnectionId?.() ?? null;
+    if (
+      currentConnectionId !== boundConnectionId
+      || !options.allowlist.isAllowed(parsedTarget.targetOrigin)
+    ) {
+      return Response.json(
+        {
+          error:
+            'Mutating Compiler Explorer proxy request was aborted because the active connection changed.',
+        },
+        { status: 409 },
+      );
+    }
+  }
+
+  if (!forwardedHeaders.has('authorization') && options.getActiveAuthHeaders) {
+    const activeHeaders = options.getActiveAuthHeaders(
+      parsedTarget.targetOrigin,
+      boundConnectionId,
+    );
+    if (activeHeaders) {
+      for (const [key, value] of Object.entries(activeHeaders)) {
+        if (value && !hasControlChars(value)) {
+          forwardedHeaders.set(key, value);
+        }
+      }
+    }
+  }
 
   let currentUrl = parsedTarget.targetUrl;
   let currentMethod = method;
@@ -743,6 +1237,15 @@ export async function handleCeProxyRequest(
       const locationHeader = upstream.headers.get('location');
       void upstream.body?.cancel().catch(() => undefined);
 
+      // Unconditionally reject 307/308 redirects (same-origin and cross-origin, with or without body)
+      // because they preserve HTTP methods, bodies, and headers across redirect hops.
+      if (upstream.status === 307 || upstream.status === 308) {
+        return Response.json(
+          { error: 'Upstream 307/308 redirect is forbidden.' },
+          { status: 403 },
+        );
+      }
+
       if (!locationHeader || hop === MAX_REDIRECT_HOPS) {
         return Response.json(
           { error: 'Upstream Compiler Explorer server returned an invalid or excessive redirect.' },
@@ -753,12 +1256,17 @@ export async function handleCeProxyRequest(
       let nextUrl: URL;
       try {
         nextUrl = new URL(locationHeader, currentUrl);
-        validateCeServerOrigin(nextUrl.origin);
-      } catch (error) {
-        const status = error instanceof CeProxyValidationError ? error.statusCode : 403;
+        if (nextUrl.username || nextUrl.password) {
+          throw new CeProxyValidationError(
+            'Upstream redirect target must not embed credentials.',
+            403,
+          );
+        }
+        validateCeServerOrigin(nextUrl.href);
+      } catch {
         return Response.json(
           { error: 'Upstream redirect target was blocked by security policy.' },
-          { status },
+          { status: 403 },
         );
       }
 
@@ -785,9 +1293,8 @@ export async function handleCeProxyRequest(
             { status: 403 },
           );
         }
-        for (const headerName of CREDENTIAL_REQUEST_HEADERS) {
-          forwardedHeaders.delete(headerName);
-        }
+        stripCredentialHeaders(forwardedHeaders);
+        stripCredentialQueryParams(nextUrl);
       }
       currentUrl = nextUrl;
     }

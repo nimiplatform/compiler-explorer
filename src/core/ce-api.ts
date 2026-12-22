@@ -14,6 +14,7 @@ import {
 } from './ce-types';
 
 export const DEFAULT_GODBOLT_SERVER_URL = 'https://godbolt.org';
+export const CE_PROXY_CONNECTION_ID_HEADER = 'x-ce-connection-id';
 
 export function getCeHostBridge(): CeHostBridge | null {
   if (typeof window === 'undefined') {
@@ -261,7 +262,7 @@ function normalizeAsmLines(raw: unknown): CeAsmLine[] {
 }
 
 export async function compileSource(
-  session: Pick<ConnectedCeSession, 'proxyBaseUrl'>,
+  session: Pick<ConnectedCeSession, 'proxyBaseUrl' | 'connectionId'>,
   request: {
     readonly compilerId: string;
     readonly source: string;
@@ -314,6 +315,7 @@ export async function compileSource(
       headers: {
         accept: 'application/json',
         'content-type': 'application/json',
+        [CE_PROXY_CONNECTION_ID_HEADER]: session.connectionId,
       },
       body: JSON.stringify(payload),
       ...(signal ? { signal } : {}),
@@ -325,7 +327,12 @@ export async function compileSource(
     `POST /api/compiler/${request.compilerId}/compile`,
   );
 
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+  if (
+    !data
+    || typeof data !== 'object'
+    || Array.isArray(data)
+    || (typeof data.code !== 'number' && !Array.isArray(data.asm))
+  ) {
     throw new Error('Compiler Explorer returned an invalid compile response object.');
   }
 
@@ -394,7 +401,7 @@ export async function fetchFormats(
 }
 
 export async function formatSource(
-  session: Pick<ConnectedCeSession, 'proxyBaseUrl'>,
+  session: Pick<ConnectedCeSession, 'proxyBaseUrl' | 'connectionId'>,
   formatterName: string,
   request: {
     readonly source: string;
@@ -412,6 +419,7 @@ export async function formatSource(
       headers: {
         accept: 'application/json',
         'content-type': 'application/json',
+        [CE_PROXY_CONNECTION_ID_HEADER]: session.connectionId,
       },
       body: JSON.stringify({
         source: request.source,

@@ -384,8 +384,10 @@ export const ConnectServerView: React.FC<ConnectServerViewProps> = ({
           <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ce-accent)]" />
           <p className="m-0 leading-relaxed">
             All compilation requests pass through a scoped Electron main-process proxy restricted
-            strictly to your single configured Compiler Explorer origin. Settings live locally under{' '}
-            <code>userData/compiler-explorer-companion/</code> and are removed immediately on
+            strictly to your single configured Compiler Explorer origin. Optional private-instance
+            credentials are encrypted with OS <code>safeStorage</code> (or kept in session-only
+            memory with zero plaintext disk persistence when OS encryption is unavailable) under{' '}
+            <code>userData/compiler-explorer-companion/</code> and removed immediately on
             Disconnect.
           </p>
         </div>

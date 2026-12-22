@@ -2,7 +2,6 @@ schema_version: 2
 manifest_role: submitted-input
 profile: standalone
 app_id: io.github.nimiplatform.compiler-explorer
-public_slug: compiler-explorer
 carriers:
   - native
 surface_tone: auto
@@ -27,7 +26,7 @@ storage_policy:
   kind: app-owned-os-storage
   os_storage_disclosure:
     - path_pattern: Electron userData within the Nimi host profile (compiler-explorer-companion/connection.json)
-      purpose: Stores your configured Compiler Explorer server URL, verified language summary, and optional private-instance Authorization header (encrypted with Electron safeStorage when available, or owner-only 0600 file fallback) used solely by the scoped main-process proxy
+      purpose: Stores your configured Compiler Explorer server URL, verified language summary, and optional private-instance Authorization header (encrypted with Electron safeStorage when available; fails closed to session-only memory with zero plaintext disk persistence when OS encryption is unavailable) used solely by the scoped main-process proxy
       expected_size_band: Under 64 KiB
     - path_pattern: Electron userData within the Nimi host profile (compiler-explorer-companion/proxy-allowlist.json)
       purpose: Machine-local allowlist restricting the main-process Compiler Explorer proxy strictly to your configured HTTP/HTTPS Compiler Explorer server origin

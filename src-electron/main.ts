@@ -16,10 +16,12 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CeCompilerCompanion } from './ce-compiler-companion.js';
+import { createCeSessionLifecycleHandlers } from './session-lifecycle.js';
 import {
   CeConnectionStore,
   CeProxyValidationError,
   CeServerOriginAllowlist,
+  createCeConnectionCoordinator,
   encodeCeProxyBaseUrl,
   handleCeProxyRequest,
   isCeProxyPathname,
@@ -28,6 +30,7 @@ import {
   validateExternalHttpUrl,
   verifyCeServerConnection,
   type CeAuthInput,
+  type CeConnectionCoordinator,
   type CeSecretCipher,
 } from './ce-proxy.js';
 
@@ -82,9 +85,27 @@ const allowedRendererUrls = [rendererUrl];
 
 let resettingRenderer = false;
 let quitting = false;
+let connectionMutationEpoch = 0;
 let allowlist: CeServerOriginAllowlist | undefined;
 let connectionStore: CeConnectionStore | undefined;
-let companion: CeCompilerCompanion | undefined;
+let connectionCoordinator: CeConnectionCoordinator | undefined;
+
+const sessionLifecycle = createCeSessionLifecycleHandlers({
+  createCompanion: (services) => {
+    if (!connectionStore || !allowlist) {
+      return null;
+    }
+    return new CeCompilerCompanion(services.integration, connectionStore, allowlist);
+  },
+  onResetRenderer: () => {
+    resetAccountScopedRenderer();
+  },
+  onCompanionError: (error) => {
+    process.stderr.write(
+      `[ce-compiler-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
+    );
+  },
+});
 
 app.setName('Compiler Explorer');
 if (process.platform === 'win32') {
@@ -166,6 +187,17 @@ void app.whenReady().then(async () => {
     electronSafeStorageCipher,
   );
   await connectionStore.load();
+  connectionCoordinator = createCeConnectionCoordinator({
+    store: connectionStore,
+    getMutationEpoch: () => connectionMutationEpoch,
+    bumpMutationEpoch: () => {
+      connectionMutationEpoch += 1;
+      return connectionMutationEpoch;
+    },
+    onClearAuthCache: async () => {
+      await session.defaultSession.clearAuthCache().catch(() => undefined);
+    },
+  });
 
   registerNimiElectronAppBridge({
     allowedRendererUrls,
@@ -177,28 +209,8 @@ void app.whenReady().then(async () => {
     },
     chromeHost,
     ipcMain,
-    onSessionReady: (services) => {
-      companion?.stop();
-      if (!connectionStore || !allowlist) {
-        return;
-      }
-      const nextCompanion = new CeCompilerCompanion(
-        services.integration,
-        connectionStore,
-        allowlist,
-      );
-      companion = nextCompanion;
-      void nextCompanion.serve().catch((error: unknown) => {
-        process.stderr.write(
-          `[ce-compiler-companion] ${error instanceof Error ? error.message : 'Unavailable'}\n`,
-        );
-      });
-    },
-    onSessionInvalidated: () => {
-      companion?.stop();
-      companion = undefined;
-      resetAccountScopedRenderer();
-    },
+    onSessionReady: sessionLifecycle.onSessionReady,
+    onSessionInvalidated: sessionLifecycle.onSessionInvalidated,
   });
 
   const renderer = new URL(rendererUrl);
@@ -251,18 +263,12 @@ void app.whenReady().then(async () => {
       },
     ) => {
       assertAllowedIpcSender(event);
-      if (!connectionStore) {
+      if (!connectionCoordinator) {
         throw new Error('Compiler Explorer connection store is not initialized.');
       }
       const serverUrl = typeof payload?.serverUrl === 'string' ? payload.serverUrl : '';
       const auth = parseAuthPayload(payload ?? {});
-      const verified = await verifyCeServerConnection({ serverUrl, auth });
-      const saved = await connectionStore.save({
-        serverUrl: verified.serverUrl,
-        serverLabel: verified.serverLabel,
-        authHeader: verified.authHeader,
-        languageCount: verified.languageCount,
-      });
+      const saved = await connectionCoordinator.connect({ serverUrl, auth });
       const pub = toPublicConnectionProfile(saved);
       return {
         ...pub,
@@ -273,10 +279,10 @@ void app.whenReady().then(async () => {
 
   ipcMain.handle('ce:disconnect', async (event) => {
     assertAllowedIpcSender(event);
-    if (!connectionStore) {
+    if (!connectionCoordinator) {
       return { ok: true };
     }
-    await connectionStore.clear();
+    await connectionCoordinator.disconnect();
     return { ok: true };
   });
 
@@ -302,7 +308,9 @@ void app.whenReady().then(async () => {
       }
       return handleCeProxyRequest(request, {
         allowlist,
-        getActiveAuthHeaders: (origin) => connectionStore?.getAuthHeadersForOrigin(origin) ?? null,
+        getActiveAuthHeaders: (origin, expectedConnectionId) =>
+          connectionStore?.getAuthHeadersForOrigin(origin, expectedConnectionId) ?? null,
+        getActiveConnectionId: () => connectionStore?.get()?.connectionId ?? null,
         rendererOrigin: renderer.origin,
       });
     }
@@ -370,8 +378,8 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', () => {
   quitting = true;
-  companion?.stop();
-  companion = undefined;
+  connectionCoordinator?.abortPending();
+  sessionLifecycle.stop();
 });
 
 async function createMainWindow(): Promise<void> {
@@ -462,16 +470,16 @@ function resetAccountScopedRenderer(): void {
     return;
   }
   resettingRenderer = true;
-  try {
-    for (const win of windows) {
-      win.destroy();
-    }
-    void createMainWindow().catch((error: unknown) => {
+  for (const win of windows) {
+    win.destroy();
+  }
+  void createMainWindow()
+    .catch((error: unknown) => {
       process.stderr.write(
         `[nimi-app-session-reset] ${error instanceof Error ? error.message : String(error)}\n`,
       );
+    })
+    .finally(() => {
+      resettingRenderer = false;
     });
-  } finally {
-    resettingRenderer = false;
-  }
 }
