@@ -1,3 +1,9 @@
+> **Independent Nimi adaptation** of [compiler-explorer/compiler-explorer](https://github.com/compiler-explorer/compiler-explorer)
+>
+> Nimi maintains this unofficial fork. No upstream endorsement is implied. [Report issues with this version to Nimi](https://github.com/nimiplatform/compiler-explorer/issues).
+>
+> Upstream maintainers are welcome to take over the integration. We honor requests to remove it even when the license allows continued use. [Adaptation policy](https://github.com/nimiplatform/nimi/blob/main/OPEN_SOURCE_ADAPTATIONS.md) · [ecosystem@nimi.ai](mailto:ecosystem@nimi.ai)
+
 # Compiler Explorer Companion (Nimi Desktop App)
 
 Native Nimi v2 Desktop Companion for [Compiler Explorer (Godbolt)](https://github.com/compiler-explorer/compiler-explorer) connecting directly to `https://godbolt.org` or your own self-hosted Compiler Explorer server over the official REST API (`/api/*`).
